@@ -78,3 +78,7 @@ python3 -B test_mc_discord.py
 ```
 
 GitHub les lance à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.1` pour `VERSION = "1.1"`). La release est créée si les tests passent.
+
+## Licence
+
+[MIT](LICENSE)
