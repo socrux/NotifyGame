@@ -1,5 +1,5 @@
 """python3 -B test_mc_discord.py"""
-import base64, gzip, http.server, importlib.util, json, os, re, tempfile, threading, time, urllib.error, urllib.request, zipfile
+import gzip, hashlib, http.server, importlib.util, json, os, re, subprocess, tempfile, threading, time, urllib.error, urllib.request, zipfile
 
 spec = importlib.util.spec_from_file_location("mcd", os.path.join(os.path.dirname(os.path.abspath(__file__)), "mc-discord.py"))
 mcd = importlib.util.module_from_spec(spec)
@@ -109,7 +109,7 @@ mcd.RE_WEBHOOK = re.compile(re.escape(base) + r"/\w+")
 
 # --- envoi : limite, bilan supprimé à la main, réseau coupé, option désactivée entre-temps
 cfg = {"serveurs": {H: {"nom": "Hardcore", "alertes": base + "/alertesH", "scores": base + "/scoresH", "everyone": True}}}
-etat = {"scores": {H: e}, "envois": [{"uuid": H, "type": "run", "texte": "run"}, {"uuid": H, "type": "bilan"}], "sauvegardes": [], "depuis": 0, "evenement": 0}
+etat = {"scores": {H: e}, "envois": [{"uuid": H, "type": "run", "texte": "run"}, {"uuid": H, "type": "bilan"}], "sauvegardes": [], "evenement": 0}
 reponses[:] = [429]
 assert mcd.envoyer(etat, cfg) == 7 and len(etat["envois"]) == 2  # gardés pour plus tard
 assert mcd.envoyer(etat, cfg) == 0 and not etat["envois"] and e["bilan_id"]
@@ -134,32 +134,68 @@ with open(journal, "w") as x:
 
 
 def podman(evenements):
-    with open(tmp + "/bin/podman", "w") as x:
-        x.write("#!/bin/sh\ncat <<'X'\n" + "\n".join(map(json.dumps, evenements)) + "\nX\n")
-    os.chmod(tmp + "/bin/podman", 0o755)
+    with open(mcd.EVENEMENTS, "w") as x:
+        x.writelines(json.dumps(ev) + "\n" for ev in evenements)
 
 
+mcd.EVENEMENTS, mcd.DEMANDE, mcd.RESULTAT = tmp + "/evenements", tmp + "/demande", tmp + "/resultat.json"
 podman([])
-os.environ["PATH"] = tmp + "/bin:" + os.environ["PATH"]
-mcd.sauver(mcd.CONFIG, {"serveurs": {}, "mot_de_passe": "secret"})
+mcd.sauver(mcd.CONFIG, {"serveurs": {}, "mot_de_passe": "secret", "adresse": "127.0.0.1:8090"})
 service = mcd.Service()
+assert "secret" not in open(mcd.CONFIG).read()  # le mot de passe en clair de la 1.0 est converti au démarrage
 mcd.Page.service = service
 page = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mcd.Page)
 threading.Thread(target=page.serve_forever, daemon=True).start()
+jeton = ""
 
 
-def appel(chemin, corps=None, mdp="secret", genre="application/json"):
-    r = urllib.request.Request(f"http://127.0.0.1:{page.server_port}{chemin}", data=corps and json.dumps(corps).encode(), headers={
-        "Authorization": "Basic " + base64.b64encode(f"admin:{mdp}".encode()).decode(), "Content-Type": genre})
+def requete(chemin, corps=None, genre="application/json", **entetes):
+    """Renvoie (code, corps, cookie posé)."""
+    r = urllib.request.Request(f"http://127.0.0.1:{page.server_port}{chemin}", data=None if corps is None else json.dumps(corps).encode(),
+                               headers={"Cookie": f"autre=1; mc-discord={jeton}", "Content-Type": genre, **entetes})
     try:
         with urllib.request.urlopen(r) as x:
-            return x.status, x.read().decode()
+            return x.status, x.read().decode(), x.headers["Set-Cookie"]
     except urllib.error.HTTPError as err:
-        return err.code, err.read().decode()
+        return err.code, err.read().decode(), err.headers["Set-Cookie"]
 
 
-assert appel("/api/serveurs", mdp="faux")[0] == 401
-assert appel("/")[1].startswith("<!doctype html>")
+def appel(*a, **k):
+    return requete(*a, **k)[:2]
+
+
+def connexion(mdp):
+    """Renvoie le jeton de session, ou l'erreur."""
+    code, corps, cookie = requete("/api/connexion", {"mot_de_passe": mdp})
+    return re.match("mc-discord=([^;]+)", cookie)[1] if code == 200 else corps
+
+
+# --- connexion : rien sans session, cookie protégé, blocage après cinq échecs même avec le bon mot de passe
+for chemin, corps in (("/api/serveurs", None), ("/api/version", None), ("/api/maj", {}), ("/api/mot-de-passe", {}), (f"/api/serveurs/{H}", {})):
+    assert appel(chemin, corps)[0] == 401, chemin
+assert not os.path.exists(mcd.DEMANDE)
+assert "Se connecter" in appel("/")[1] and "webhook" not in appel("/")[1].lower()
+assert requete("/api/connexion", {"mot_de_passe": "secret"}, genre="text/plain")[0] == 400  # formulaire d'un autre site
+assert requete("/api/connexion", ["secret"])[0] == 400 and requete("/api/connexion", {})[0] == 400
+cookie = requete("/api/connexion", {"mot_de_passe": "secret"})[2]
+assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Secure" not in cookie
+assert "; Secure" in requete("/api/connexion", {"mot_de_passe": "secret"}, **{"X-Forwarded-Proto": "https"})[2]
+for _ in range(5):
+    assert "incorrect" in connexion("faux")
+assert "Trop d'essais" in connexion("secret")
+service.echecs = {ip: (n, 0) for ip, (n, _) in service.echecs.items()}  # cinq minutes plus tard
+jeton = connexion("secret")
+assert appel("/api/serveurs")[0] == 200 and "Se déconnecter" in appel("/")[1]
+service.sessions[jeton] = time.time() - 1
+assert appel("/api/serveurs")[0] == 401  # session expirée
+autre, jeton = connexion("secret"), connexion("secret")
+assert "8 caractères" in appel("/api/mot-de-passe", {"actuel": "secret", "nouveau": "court"})[1]
+assert "incorrect" in appel("/api/mot-de-passe", {"actuel": "faux", "nouveau": "nouveau-secret"})[1]
+assert appel("/api/mot-de-passe", {"actuel": "secret", "nouveau": "nouveau-secret"})[0] == 200
+assert list(service.sessions) == [jeton] and "incorrect" in connexion("secret")  # les autres navigateurs sont déconnectés
+assert "Max-Age=0" in requete("/api/deconnexion", {})[2] and appel("/api/serveurs")[0] == 401
+jeton = connexion("nouveau-secret")
+
 assert [(s["uuid"], s["mod"]) for s in json.loads(appel("/api/serveurs")[1])] == [(P, False), (H, True)]
 assert appel(f"/api/serveurs/{H}", {"nom": "x"}, genre="text/plain")[0] == 400  # formulaire d'un autre site
 assert "webhook des alertes" in appel(f"/api/serveurs/{P}", {"nom": "P", "alertes": "", "scores": None})[1]
@@ -201,8 +237,173 @@ assert sorted(textes[2:]) == sorted([
 assert appel(f"/api/serveurs/{H}", {"nom": "HC", "everyone": False, "alertes": None, "scores": ""})[0] == 200
 assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None})[0] == 200
 relance = mcd.Service()
+relance.verifier("nouveau-secret", "ip")
 assert relance.cfg["serveurs"][H] == {"nom": "HC", "everyone": False, "alertes": None, "scores": base + "/scoresH"}
 assert relance.cfg["serveurs"][P]["alertes"] is None and len(relance.etat["scores"][H]["runs"]) == 3
 assert os.stat(mcd.CONFIG).st_mode & 0o777 == 0o600
+
+# --- faux GitHub et faux systemctl
+github = {}
+
+
+class GitHub(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path in github else 404)
+        self.end_headers()
+        self.wfile.write(github.get(self.path, b""))
+
+    def log_message(self, *a):
+        pass
+
+
+faux = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
+threading.Thread(target=faux.serve_forever, daemon=True).start()
+mcd.RELEASES, mcd.FICHIER = (f"http://127.0.0.1:{faux.server_port}{x}" for x in ("/release", "/v{}"))
+
+
+def publier(version, programme, empreinte=None):
+    github["/v" + version] = programme.encode()
+    github["/release"] = json.dumps({"tag_name": "v" + version, "assets": [
+        {"name": "mc-discord.py", "digest": "sha256:" + (empreinte or hashlib.sha256(programme.encode()).hexdigest())}]}).encode()
+
+
+def commande(nom, contenu):
+    with open(f"{tmp}/bin/{nom}", "w") as x:
+        x.write("#!/bin/bash\n" + contenu)
+    os.chmod(f"{tmp}/bin/{nom}", 0o755)
+
+
+os.environ["PATH"] = tmp + "/bin:" + os.environ["PATH"]
+commande("systemctl", f"""echo "$*" >> {tmp}/systemctl
+[ ! -e {tmp}/panne ] || [ "$*" != "--quiet restart mc-discord.service" ]""")
+
+# --- mise à jour : la page dépose seulement une demande, l'unité à part n'installe que la release vérifiée
+temoin = tmp + "/temoin"
+nouveau = f"import sys; open({temoin!r}, 'w').write(sys.argv[1])"
+publier("99.0", nouveau)
+v = json.loads(appel("/api/version")[1])
+assert (v["installee"], v["publiee"], v["nouvelle"], v["en_cours"], v["resultat"]) == (mcd.VERSION, "99.0", True, False, None), v
+assert appel("/api/maj", {"version": "1.0", "adresse": "http://ailleurs"})[0] == 200
+assert os.path.getsize(mcd.DEMANDE) == 0 and json.loads(appel("/api/version")[1])["en_cours"]
+
+
+def resultat_maj():
+    mcd.mettre_a_jour()
+    v = json.loads(appel("/api/version")[1])
+    assert not v["en_cours"] and not os.path.exists(mcd.DEMANDE)
+    return v["resultat"]["etat"], v["resultat"]["texte"]
+
+
+assert resultat_maj() == ("ok", "Version 99.0 installée.") and open(temoin).read() == "install"
+os.remove(temoin)
+publier("99.0", nouveau, "0" * 64)
+assert "empreinte" in resultat_maj()[1]
+publier("1.0", nouveau)
+assert "déjà la dernière" in resultat_maj()[1]  # jamais de retour à une version plus vieille
+publier("../../ailleurs", nouveau)
+assert resultat_maj()[0] == "erreur" and not os.path.exists(temoin)
+publier("99.1", "import sys; sys.exit('Échec, version précédente remise en place : boum')")
+assert resultat_maj() == ("erreur", "Mise à jour impossible : version précédente remise en place : boum")
+mcd.sauver(mcd.RESULTAT, {"etat": "en cours", "texte": "", "date": time.time() - 3600})
+assert not json.loads(appel("/api/version")[1])["en_cours"]  # une mise à jour coupée ne bloque pas le bouton
+
+
+# --- reprise d'une 1.0 : même adresse, même mot de passe, webhooks et historique intacts, sans question
+def machine(nom):
+    global vm
+    vm = f"{tmp}/{nom}"
+    mcd.PROGRAMME, mcd.UNITES, mcd.LIEN_CONFIG = vm + "/bin/mc-discord", vm + "/systemd/", vm + "/etc/mc-discord.json"
+    mcd.CONFIG, mcd.ETAT = vm + "/var/config.json", vm + "/var/etat.json"
+    os.makedirs(vm + "/etc")
+
+
+def fichiers():
+    return {os.path.relpath(os.path.join(d, x), vm): open(os.path.join(d, x), "rb").read() for d, _, noms in os.walk(vm) for x in noms}
+
+
+def installer():
+    """Renvoie None si tout va bien, sinon le message d'erreur."""
+    open(tmp + "/systemctl", "w").close()
+    try:
+        mcd.installer()
+    except SystemExit as err:
+        return str(err)
+
+
+machine("vm")
+ADRESSE = f"127.0.0.1:{page.server_port}"
+P_1_0 = f'NON_REGLE = 1\nADRESSE = ("127.0.0.1", {page.server_port})  # adresse du tunnel\n'.encode()
+C_1_0 = {"serveurs": {H: {"nom": "HC", "alertes": base + "/a", "scores": base + "/s", "everyone": True}}, "mot_de_passe": "ancien-clair"}
+E_1_0 = {"scores": relance.etat["scores"], "envois": [], "sauvegardes": ["x"], "depuis": 5, "evenement": 7}
+mcd.ecrire(mcd.PROGRAMME, P_1_0, 0o644)
+mcd.ecrire(mcd.UNITES + "mc-discord.service", b"unite 1.0", 0o644)
+mcd.sauver(mcd.LIEN_CONFIG, C_1_0)
+mcd.sauver(mcd.ETAT, E_1_0)
+saisies = []
+mcd.demander_adresse = lambda: saisies.pop()  # plante si la question est posée sans être attendue
+os.geteuid, vrai = lambda: 0, os.geteuid
+
+avant = fichiers()
+open(tmp + "/panne", "w").close()
+assert "version précédente remise en place" in installer()
+apres = fichiers()
+assert apres.pop("bin/mc-discord.ancien") == P_1_0 and apres == avant and not os.path.islink(mcd.LIEN_CONFIG)
+assert open(tmp + "/systemctl").read().endswith("daemon-reload\nrestart mc-discord.service\n")
+os.remove(tmp + "/panne")
+
+assert installer() is None
+assert json.load(open(mcd.LIEN_CONFIG)) == {**C_1_0, "adresse": ADRESSE} and os.path.islink(mcd.LIEN_CONFIG)
+assert json.load(open(mcd.ETAT)) == E_1_0 and set(os.listdir(mcd.UNITES)) == set(mcd.CONTENU_UNITES)
+assert open(mcd.PROGRAMME, "rb").read() == open(mcd.__file__, "rb").read() and os.access(mcd.PROGRAMME, os.X_OK)
+repris = mcd.Service()
+repris.verifier("ancien-clair", "ip")
+assert "ancien-clair" not in open(mcd.LIEN_CONFIG).read() and repris.cfg["serveurs"] == C_1_0["serveurs"] and repris.etat == E_1_0
+
+# --- réinstaller par-dessus une 1.1 ne change aucun réglage ; mot de passe oublié
+avant = fichiers()
+assert installer() is None and fichiers() == avant
+mcd.remplacer_mot_de_passe()
+relance = mcd.Service()
+assert relance.cfg["serveurs"] == C_1_0["serveurs"] and relance.cfg["mot_de_passe"] != repris.cfg["mot_de_passe"]
+
+# --- nouvelle installation : l'adresse est demandée ; un échec ne laisse rien
+machine("vm2")
+saisies[:] = [ADRESSE] * 2
+open(tmp + "/panne", "w").close()
+assert "rien n’a été installé" in installer() and fichiers() == {}
+os.remove(tmp + "/panne")
+assert installer() is None and json.load(open(mcd.CONFIG))["adresse"] == ADRESSE and not saisies
+os.geteuid = vrai
+assert mcd.lire_adresse("10.8.0.1:8090") == ("10.8.0.1", 8090)
+for texte in ("", "8090", "10.8.0.1", "10.8.0.1:80", "10.8.0.1:99999", "10.8.0.500:8090", "exemple.fr:8090", None):
+    try:
+        mcd.lire_adresse(texte)
+    except ValueError:
+        continue
+    raise AssertionError(texte)
+
+# --- install.sh avec un faux téléchargement : seul un fichier à la bonne empreinte est lancé
+commande("id", "echo 0")
+commande("podman", "")
+commande("curl", f"""[ "$1 $2" = "-fsSL -o" ] || exit 1
+case $4 in */releases/latest) cp {tmp}/release "$3" ;; */download/v99.2/mc-discord.py) cp {tmp}/fichier "$3" ;; *) exit 1 ;; esac""")
+os.mkdir(tmp + "/provisoire")
+
+
+def install_sh(empreinte=None):
+    publier("99.2", nouveau, empreinte)
+    for nom_fichier, chemin in (("release", "/release"), ("fichier", "/v99.2")):
+        with open(f"{tmp}/{nom_fichier}", "wb") as x:
+            x.write(github[chemin])
+    with open(os.path.join(os.path.dirname(mcd.__file__), "install.sh")) as script:  # lu sur l'entrée standard, comme en vrai
+        r = subprocess.run(["bash"], stdin=script, capture_output=True, text=True, env={**os.environ, "TMPDIR": tmp + "/provisoire"})
+    assert os.listdir(tmp + "/provisoire") == []  # rien ne reste du téléchargement
+    return r
+
+
+r = install_sh("0" * 64)
+assert r.returncode == 1 and "empreinte" in r.stderr and not os.path.exists(temoin), r
+r = install_sh()
+assert r.returncode == 0 and open(temoin).read() == "install", r
 
 print("Tout est OK")
