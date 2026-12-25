@@ -86,10 +86,10 @@ runs = mcd.lire_octets(h, (
     + reset("10:05:00", 1, "Bob drowned", "5m 0s") + srv("10:05:01", "Handicap de Bob : Muet")
     + reset("10:06:00", 2, "Bob drowned", "1m 0s") + reset("10:07:00", 3, "Bob drowned", "1m 0s")).encode())
 assert [r["handicaps"] for r in runs] == [{"Bob": ["Sourd", "Crises d'épilepsie", "Myopie"]}, {"Bob": ["Muet"]}, {}], runs
-assert mcd.message_run(runs[0], False)["embeds"][0]["fields"] == [
+assert mcd.carte_run(runs[0])["fields"] == [
     {"name": "☠️ Bob", "value": "⏳ 5m 00s\n♿ Sourd\n♿ Crises d'épilepsie\n♿ Myopie", "inline": True}]
 for run in (runs[2], {k: v for k, v in runs[1].items() if k != "handicaps"}):
-    assert "♿" not in mcd.en_texte(mcd.message_run(run, False))
+    assert "♿" not in mcd.en_texte(mcd.carte_run(run))
 
 # --- faux Discord
 recu, reponses = [], []
@@ -97,15 +97,16 @@ recu, reponses = [], []
 
 def verifier_limites(message):
     """Celles de Discord, qui refuse tout le message si une seule est dépassée."""
-    assert len(message["content"]) <= 2000 and (message["content"] or message["embeds"])
-    for c in message.get("embeds", []):
+    cartes = message.get("embeds", [])
+    assert len(message["content"]) <= 2000 and (message["content"] or cartes) and len(cartes) <= 10
+    assert sum(len(c["title"] + c["description"]) + sum(len(x["name"] + x["value"]) for x in c["fields"]) for c in cartes) <= 6000
+    for c in cartes:
         assert 1 <= len(c["title"]) <= 256 and len(c["description"]) <= 4096 and len(c["fields"]) <= 25, c
         assert all(1 <= len(x["name"]) <= 256 and 1 <= len(x["value"]) <= 1024 for x in c["fields"]), c
-        assert len(c["title"] + c["description"]) + sum(len(x["name"] + x["value"]) for x in c["fields"]) <= 6000, c
 
 
 def texte(message):
-    return mcd.en_texte(message) if "embeds" in message else message["content"]
+    return "\n".join(filter(None, [message["content"], *map(mcd.en_texte, message.get("embeds", []))]))
 
 
 class Discord(http.server.BaseHTTPRequestHandler):
@@ -140,31 +141,82 @@ mcd.ETAT, mcd.CONFIG = tmp + "/etat/etat.json", tmp + "/cfg.json"
 mcd.VOLUMES, mcd.SAUVEGARDES = tmp + "/vol", tmp + "/bak"
 mcd.RE_WEBHOOK = re.compile(re.escape(base) + r"/\w+")
 
-# --- envoi : limite, bilan supprimé à la main, réseau coupé, option désactivée entre-temps
-cfg = {"serveurs": {H: {"nom": "Hardcore", "alertes": base + "/alertesH", "scores": base + "/scoresH", "everyone": True}}}
-etat = {"scores": {H: e}, "envois": [{"uuid": H, "type": "run", "texte": "run"}, {"uuid": H, "type": "bilan"}], "sauvegardes": [], "evenement": 0}
+# --- alertes : limite de Discord, réseau coupé, option désactivée entre-temps
+cfg = {"serveurs": {H: {"nom": "Hardcore", "alertes": base + "/alertesH", "scores": None, "everyone": True}}}
+etat = {"scores": {}, "envois": [{"uuid": H, "type": "alerte", "texte": x} for x in "ab"], "sauvegardes": [], "evenement": 0}
 reponses[:] = [429]
-assert mcd.envoyer(etat, cfg) == 7 and len(etat["envois"]) == 2  # gardés pour plus tard
-assert mcd.envoyer(etat, cfg) == 0 and not etat["envois"] and e["bilan_id"]
-assert recu[1][2]["allowed_mentions"] == {"parse": ["everyone"]} and recu[2][2]["allowed_mentions"] == {"parse": []}
-etat["envois"] = [{"uuid": H, "type": "bilan"}]
+assert mcd.envoyer(etat, cfg) == 7 and len(etat["envois"]) == 2  # gardées pour plus tard
 reponses[:] = [404]
-assert mcd.envoyer(etat, cfg) == 0 and [r[0] for r in recu[-2:]] == ["DELETE", "POST"]
+assert mcd.envoyer(etat, cfg) == 0 and not etat["envois"] and len(recu) == 3  # refusée pour de bon : on passe à la suivante
 etat["envois"] = [{"uuid": H, "type": "alerte", "texte": "x"}]
 coupe = {"serveurs": {H: {**cfg["serveurs"][H], "alertes": "http://127.0.0.1:1/w"}}}
 assert mcd.envoyer(etat, coupe) == 30 and len(etat["envois"]) == 1
 assert mcd.envoyer(etat, {"serveurs": {}}) == 0 and not etat["envois"]
-carte = mcd.message_run(r2, True)
-assert carte["content"].startswith("@everyone 🚨") and mcd.message_run(r2, False)["content"].startswith("🚨")
-assert carte["embeds"][0]["title"] == "⚔️ Bob assassiné·e par Alice" and "using [Épée]" in carte["embeds"][0]["description"]
-assert [x["name"] for x in carte["embeds"][0]["fields"]] == ["⚔️ Alice", "☠️ Bob"], carte
-foule = {f"Joueur_tres_long_{i}": 9999 - i for i in range(60)}  # démesuré, vide : toujours accepté par Discord
+
+# --- scores : un seul message, plusieurs quand il déborde, et seulement ce qui change
+c = mcd.carte_run(r2)
+assert c["title"] == "⚔️ Run #2 · Bob assassiné·e par Alice" and "using [Épée]" in c["description"]
+assert [x["name"] for x in c["fields"]] == ["⚔️ Alice", "☠️ Bob"], c
+
+
+def salon(annonce=False):
+    """Met le salon à jour. Renvoie (méthode, nombre de cartes, @everyone ?) par demande reçue par Discord."""
+    recu.clear()
+    s["annonce"] = annonce
+    mcd.synchroniser(base + "/salon", s)
+    assert not s["annonce"] and len(s["messages"]) == len(mcd.pages_scores(s))
+    return [(methode, corps and len(corps["embeds"]), bool(corps) and corps["allowed_mentions"]["parse"] == ["everyone"])
+            for methode, _, corps in recu]
+
+
+def mourir(fois=1):
+    for _ in range(fois):
+        s["runs"].append({**r1, "num": len(s["runs"]) + 1})
+
+
+s = mcd.scores_neufs()
+assert salon() == [("POST", 1, False)] and salon() == []  # le podium seul, puis rien à changer
+mourir()
+assert salon() == [("PATCH", 2, False)] and recu[0][2]["content"] == "🚨 **WORLD RESET — Run #1**"
+mourir()
+assert salon(annonce=True) == [("DELETE", None, False), ("POST", 3, True)]
+assert recu[1][2]["content"] == "@everyone 🚨 **WORLD RESET — Run #2**"
+assert [x["title"][:8] for x in recu[1][2]["embeds"]] == ["💀 Run #1", "💀 Run #2", "🏆 PODIUM"]
+assert salon() == [] and len(s["messages"]) == 1
+mourir(7)
+assert salon() == [("PATCH", 10, False)]
+mourir()
+assert salon(annonce=True) == [("PATCH", 10, False), ("POST", 1, True)]  # plein : le podium passe dans un deuxième message
+mourir()
+assert salon() == [("PATCH", 2, False)]  # le premier message ne bouge plus
+mourir(20)
+assert salon() == [("PATCH", 10, False), ("POST", 10, False), ("POST", 2, False)]
+s = json.loads(json.dumps(s))
+mourir()
+reponses[:] = [404]
+assert salon() == [("PATCH", 3, False), ("POST", 3, False)]  # supprimé à la main : remis
+s["messages"][1][1] = "ancien style"
+reponses[:] = [404]
+assert [x[0] for x in salon()] == ["PATCH", "DELETE", "DELETE", "POST", "POST", "POST"]  # l'ordre des runs est gardé
+del s["runs"][5:]
+assert [x[0] for x in salon()] == ["DELETE"] * 3 + ["PATCH"]
+mourir(20)
+s["messages"], s["annonce"], reponses[:] = [], True, [200, 429]
+try:
+    mcd.synchroniser(base + "/salon", s)
+    raise AssertionError("429 attendu")
+except urllib.error.HTTPError as err:
+    assert mcd.attente(err) == 7 and len(s["messages"]) == 1 and s["annonce"]
+assert salon(annonce=True) == [("POST", 10, False), ("POST", 6, True)]  # reprend au deuxième, sans doublon
+
+foule = {f"Joueur_tres_long_{i}": 9999 - i for i in range(60)}  # démesuré ou vide : toujours accepté par Discord
 for run in ({**r2, "joueurs": foule, "handicaps": {j: ["Désorientation spatiale"] * 67 for j in foule}},
             {"num": 1, "mort": None, "duree": None, "victime": None, "tueur": None, "joueurs": {}},
             {**r1, "mort": "x" * 900, "joueurs": {"Bob": 5}, "handicaps": {"Bob": [f"Handicap {i}" for i in range(67)]}}):
-    verifier_limites(mcd.message_run(run, True))
-    verifier_limites(mcd.message_bilan({"temps": foule, "runs": [{**run, "victime": j} for j in foule]}))
-verifier_limites(mcd.message_bilan(mcd.scores_neufs()))
+    pages = mcd.pages_scores({"temps": foule, "runs": [{**run, "victime": j} for j in foule]})
+    assert sum(len(p["embeds"]) for p in pages) == 61
+    for page in pages:
+        verifier_limites({**page, "content": "@everyone " + page["content"]})
 os.remove(mcd.ETAT)
 
 # --- le service complet, réglé par la page web : deux serveurs, deux Discord
@@ -252,7 +304,8 @@ assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": base + "/ale
 recu.clear()
 service.tour()
 assert [(r[1], texte(r[2]).split("\n")[0]) for r in recu] == [
-    ("scoresH", "📊 BILAN DES RUNS"), ("alertesP", "🔔 Alertes activées pour **Prominence**")], recu
+    ("alertesP", "🔔 Alertes activées pour **Prominence**"), ("scoresH", "🚨 **WORLD RESET — Run #2**")], recu
+assert [x["title"][:8] for x in recu[1][2]["embeds"]] == ["💀 Run #1", "⚔️ Run #", "🏆 PODIUM"]  # sans @everyone : rien de neuf
 
 with open(journal, "a") as x:
     x.write(reset("20:30:10", 3, "Alice was blown up by Creeper", "30m 0s"))
@@ -271,8 +324,8 @@ service.tour()
 service.prochaine_alerte = 0
 service.tour()  # rien ne sort deux fois
 textes = [(r[1], texte(r[2]).split("\n")[0]) for r in recu if r[0] == "POST"]
-assert textes[:2] == [("scoresH", "@everyone 🚨 **WORLD RESET — Run #3**"), ("scoresH", "📊 BILAN DES RUNS")], textes
-assert sorted(textes[2:]) == sorted([
+assert textes.pop() == ("scoresH", "@everyone 🚨 **WORLD RESET — Run #3**") and [r[0] for r in recu if r[1] == "scoresH"] == ["DELETE", "POST"], recu
+assert sorted(textes) == sorted([
     ("alertesP", "🟢 **Prominence** démarre"), ("alertesP", "🔴 **Prominence** est arrêté"),
     ("alertesP", "💥 **Prominence** s'est arrêté brutalement (code 137 : arrêt forcé ou manque de mémoire)"),
     ("alertesP", "💾 Sauvegarde de **Prominence** terminée (2 Mo)"), ("alertesP", "❌ Sauvegarde de **Prominence** incomplète, à refaire")]), textes
@@ -285,6 +338,23 @@ relance.verifier("nouveau-secret", "ip")
 assert relance.cfg["serveurs"][H] == {"nom": "HC", "everyone": False, "alertes": None, "scores": base + "/scoresH", "statuts": None}
 assert relance.cfg["serveurs"][P]["alertes"] is None and len(relance.etat["scores"][H]["runs"]) == 3
 assert os.stat(mcd.CONFIG).st_mode & 0o777 == 0o600
+
+# --- état écrit par la 1.3 : l'ancien bilan devient le message unique, sans prévenir personne
+etat_1_3 = json.load(open(mcd.ETAT))
+for vieux in etat_1_3["scores"].values():
+    del vieux["messages"], vieux["annonce"]
+    vieux["bilan_id"] = "77"
+etat_1_3["envois"] = [{"uuid": H, "type": "run", "texte": {"content": "x"}}, {"uuid": H, "type": "bilan"}]
+mcd.sauver(mcd.ETAT, etat_1_3)
+relance = mcd.Service()
+recu.clear()
+relance.tour()
+[(methode, salon_scores, corps)] = [x for x in recu if x[1] == "scoresH"]
+assert methode == "PATCH" and corps["allowed_mentions"]["parse"] == [] and len(corps["embeds"]) == 4 and not relance.etat["envois"]
+recu.clear()
+relance = mcd.Service()
+relance.tour()
+assert not [x for x in recu if x[1] == "scoresH"] and len(relance.etat["scores"][H]["runs"]) == 3  # redémarrer ne renvoie rien
 
 # --- en ligne ou hors ligne : un message par salon, modifié sur place
 mcd.STATUTS = {tmp + "/absent.json", tmp + "/states.json"}

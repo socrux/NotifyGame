@@ -4,13 +4,17 @@ Notifications Discord pour des serveurs de jeu gérés par [Pelican](https://pel
 
 - **Alertes** : démarrage, arrêt, crash, sauvegarde terminée ou ratée.
 - **En ligne ou hors ligne** : un seul message par salon, modifié sur place. Les serveurs qui ont le même webhook partagent le message.
-- **Scores** (serveurs Minecraft avec le mod HardcoreReset) : un message par run, puis un bilan unique avec les temps de jeu, les morts et les trahisons. Les anciens scores s'importent depuis un zip de sauvegarde Crafty.
+- **Scores** (serveurs Minecraft avec le mod HardcoreReset) : un seul message avec toutes les runs et le podium (temps de jeu, morts, trahisons), mis à jour à chaque mort. Il continue dans un deuxième message quand il est plein. Les anciens scores s'importent depuis un zip de sauvegarde Crafty.
 
 Chaque serveur a ses propres webhooks, donc son propre Discord.
 
 ### En ligne ou hors ligne
 
 L'état vient de Wings, qui l'écrit chaque minute dans `states.json` : un changement apparaît donc en une à deux minutes. Le message est réécrit toutes les 10 minutes même sans changement. Si sa date « Vérifié » a plus de 20 minutes, c'est la machine entière (ou ce service) qui ne répond plus.
+
+### Scores
+
+Modifier un message ne prévient personne. Avec « Mentionner @everyone », le dernier message est donc supprimé puis renvoyé à chaque run, pour que la notification parte. À chaque démarrage, les messages sont comparés à ce qu'ils devraient être et corrigés si besoin : un changement de style s'applique ainsi aux anciennes runs.
 
 ### Handicaps par run
 
@@ -90,7 +94,7 @@ Le nom doit mener à la machine. S'il n'est pas public, ajouter `tls internal` d
 python3 -B test_mc_discord.py
 ```
 
-GitHub les lance à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.3` pour `VERSION = "1.3"`). La release est créée si les tests passent.
+GitHub les lance à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.4` pour `VERSION = "1.4"`). La release est créée si les tests passent.
 
 ## Licence
 

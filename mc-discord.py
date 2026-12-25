@@ -28,7 +28,7 @@ import zipfile
 import zlib
 from collections import Counter
 
-VERSION = "1.3"
+VERSION = "1.4"
 RELEASES = "https://api.github.com/repos/socrux/NotifyGame/releases/latest"
 FICHIER = "https://github.com/socrux/NotifyGame/releases/download/v{}/mc-discord.py"
 
@@ -62,7 +62,8 @@ def scores_neufs():
     return {
         "runs": [], "connus": [], "temps": {}, "sessions": {}, "handicaps": {}, "bloc": None,
         "horloge": 0, "seconde": None, "inode": None, "position": 0,
-        "bilan_id": None,
+        "messages": [], "annonce": False,  # [identifiant, empreinte] de chaque message du salon
+        "bilan_id": None,  # avant la 1.4 ; gardé pour pouvoir y revenir
     }
 
 
@@ -198,33 +199,30 @@ def champ(nom, lignes, limite=1024):
     return {"name": nom, "value": texte, "inline": True}
 
 
-def carte(titre, description, couleur, champs, contenu=""):
-    return {"content": contenu, "embeds": [
-        {"title": titre[:256], "description": description, "color": couleur, "fields": champs[:25]}]}
+def carte(titre, description, couleur, champs):
+    return {"title": titre[:256], "description": description, "color": couleur, "fields": champs[:25]}
 
 
-def message_run(run, everyone):
-    # Le titre reste hors de la carte : c'est lui qu'on lit dans la notification du téléphone.
-    contenu = f"{'@everyone ' if everyone else ''}🚨 **WORLD RESET — Run #{run['num']}**"
+def carte_run(run):
     description = f"⏱️ Temps survécu : **{run['duree'] or 'inconnu'}**"
     if run["tueur"]:
-        titre, couleur = f"⚔️ {run['victime']} assassiné·e par {run['tueur']}", VIOLET
+        titre, couleur = f"⚔️ Run #{run['num']} · {run['victime']} assassiné·e par {run['tueur']}", VIOLET
         description = f"> {run['mort']}\n{description}"
     else:
-        titre, couleur = f"💀 {run['mort'] or 'Mort inconnue'}", ROUGE
+        titre, couleur = f"💀 Run #{run['num']} · {run['mort'] or 'Mort inconnue'}", ROUGE
     champs = []
     for joueur, t in par_valeur(run["joueurs"]):
         signe = "☠️" if joueur == run["victime"] else "⚔️" if joueur == run["tueur"] else "👤"
         recus = [f"♿ {h}" for h in run.get("handicaps", {}).get(joueur, [])]
         champs.append(champ(f"{signe} {joueur}", [f"⏳ {duree(t)}", *recus], min(1024, 5000 // len(run["joueurs"]))))
-    return carte(titre, description, couleur, champs, contenu)
+    return carte(titre, description, couleur, champs)
 
 
 def classement(paires):
     return [f"{'🥇🥈🥉'[i] if i < 3 else f'**{i + 1}.**'} **{joueur}** · {valeur}" for i, (joueur, valeur) in enumerate(paires)]
 
 
-def message_bilan(e):
+def carte_podium(e):
     totaux = Counter(e["temps"])
     for run in e["runs"]:
         totaux.update(run["joueurs"])
@@ -234,16 +232,29 @@ def message_bilan(e):
     texte = f"🪦 Runs terminés : **{len(e['runs'])}**\n⏳ Temps de jeu total : **{duree(sum(totaux.values()))}**"
     if trahisons:
         texte += f"\n⚔️ Trahisons : **{trahisons}**"
-    return carte("📊 BILAN DES RUNS", texte, OR, [
-        champ("🏆 Temps de jeu", classement((j, duree(t)) for j, t in par_valeur(totaux))),
+    return carte("🏆 PODIUM", texte, OR, [
+        champ("⏳ Temps de jeu", classement((j, duree(t)) for j, t in par_valeur(totaux))),
         champ("☠️ Morts", classement((j, f"{n} mort{'s' if n > 1 else ''}") for j, n in par_valeur(morts)))])
 
 
-def en_texte(message):
-    """La même carte en texte simple, pour l'aperçu de la page."""
-    c = message["embeds"][0]
-    return "\n".join(filter(None, [message["content"], c["title"], c["description"], *(
-        f"\n{x['name']}\n{x['value']}" for x in c["fields"])]))
+def pages_scores(e):
+    """Tout le salon : les runs du plus ancien au plus récent, puis le podium, en aussi peu de messages que possible."""
+    pages, place = [], 0
+    for c in [*map(carte_run, e["runs"]), carte_podium(e)]:
+        taille = len(c["title"] + c["description"]) + sum(len(x["name"] + x["value"]) for x in c["fields"])
+        if not pages or len(pages[-1]["embeds"]) == 10 or taille > place:  # Discord : 10 cartes et 6000 caractères
+            pages.append({"content": "", "embeds": []})
+            place = 5900
+        pages[-1]["embeds"].append(c)
+        place -= taille
+    if e["runs"]:  # hors des cartes : c'est ce qu'on lit dans la notification du téléphone
+        pages[-1]["content"] = f"🚨 **WORLD RESET — Run #{e['runs'][-1]['num']}**"
+    return pages
+
+
+def en_texte(c):
+    """Une carte en texte simple, pour l'aperçu de la page."""
+    return "\n".join([c["title"], c["description"], *(f"\n{x['name']}\n{x['value']}" for x in c["fields"])])
 
 
 # ---------------------------------------------------------------- Discord
@@ -272,33 +283,58 @@ def supprimer(url, message):
             raise
 
 
+def attente(err):
+    """Secondes avant de réessayer, ou None si Discord refuse pour de bon."""
+    if isinstance(err, urllib.error.HTTPError):
+        return max(5, float(err.headers.get("Retry-After") or 30)) if err.code == 429 or err.code >= 500 else None
+    return 30
+
+
 def envoyer(etat, cfg):
-    """Vide la file d'envoi. Renvoie le nombre de secondes à attendre avant de réessayer."""
+    """Vide la file des alertes. Renvoie le nombre de secondes à attendre avant de réessayer."""
     while etat["envois"]:
         envoi = etat["envois"][0]
-        serveur = cfg["serveurs"].get(envoi["uuid"], {})
-        url = serveur.get("alertes" if envoi["type"] == "alerte" else "scores")
+        url = cfg["serveurs"].get(envoi["uuid"], {}).get("alertes")
         try:
-            if not url:
-                pass  # désactivé entre-temps
-            elif envoi["type"] == "bilan":  # un seul bilan dans le salon, toujours sous le dernier run
-                e = etat["scores"][envoi["uuid"]]
-                if e["bilan_id"]:
-                    supprimer(url, e["bilan_id"])
-                    e["bilan_id"] = None
-                e["bilan_id"] = discord(url + "?wait=true", "POST", message_bilan(e))["id"]
-            else:
-                discord(url, "POST", envoi["texte"], ["everyone"] if envoi["type"] == "run" else [])
-        except urllib.error.HTTPError as err:
-            if err.code == 429 or err.code >= 500:
-                return max(5, float(err.headers.get("Retry-After") or 30))
-            print(f"Message refusé par Discord (HTTP {err.code}), abandonné : {envoi}")
+            if url:  # sinon désactivé entre-temps
+                discord(url, "POST", envoi["texte"])
         except OSError as err:
-            print(f"Discord injoignable, nouvel essai dans 30 s : {err}")
-            return 30
+            if delai := attente(err):
+                print(f"Discord injoignable, nouvel essai dans {delai:.0f} s : {err}")
+                return delai
+            print(f"Message refusé par Discord ({err}), abandonné : {envoi}")
         etat["envois"].pop(0)
         sauver(ETAT, etat)
     return 0
+
+
+def synchroniser(url, e):
+    """Met le salon des scores à jour en ne touchant qu'aux messages qui changent. Reprend où il en était après une erreur."""
+    pages, messages = pages_scores(e), e["messages"]
+
+    def garder(nombre):
+        while len(messages) > nombre:
+            supprimer(url, messages[-1][0])
+            messages.pop()
+
+    # Modifier un message ne prévient personne : pour @everyone, le dernier est supprimé puis renvoyé.
+    garder(len(pages) - 1 if e["annonce"] else len(pages))
+    for i, page in enumerate(pages):
+        empreinte = hashlib.sha256(json.dumps(page).encode()).hexdigest()
+        if i < len(messages) and messages[i][1] != empreinte:
+            try:
+                discord(f"{url}/messages/{messages[i][0]}", "PATCH", page)
+                messages[i][1] = empreinte
+            except urllib.error.HTTPError as err:
+                if err.code != 404:
+                    raise
+                garder(i + 1)  # supprimé à la main : les suivants repartent aussi, pour rester dans l'ordre
+                messages.pop()
+        if i >= len(messages):
+            annonce = e["annonce"] and page is pages[-1]
+            envoi = {**page, "content": "@everyone " + page["content"]} if annonce else page
+            messages.append([discord(url + "?wait=true", "POST", envoi, ["everyone"] if annonce else [])["id"], empreinte])
+    e["annonce"] = False
 
 
 def alerter(etat, uuid, texte):
@@ -407,8 +443,9 @@ def actualiser_statuts(etat, cfg):
         # Réécrit toutes les 10 min même sans changement : si toute la machine tombe, la date le montre.
         if maintenant < m["prochain"] and m.get("champs", ()) in (None, champs):  # () : message écrit par la 1.2
             continue
-        complet = carte("📡 ÉTAT DES SERVEURS", f"Vérifié <t:{maintenant}:R>\n-# Au-delà de 20 minutes, la machine ne répond plus.",
-                        couleur, champs)
+        complet = {"content": "", "embeds": [carte(
+            "📡 ÉTAT DES SERVEURS", f"Vérifié <t:{maintenant}:R>\n-# Au-delà de 20 minutes, la machine ne répond plus.",
+            couleur, champs)]}
         try:
             if m["id"]:
                 try:
@@ -421,11 +458,9 @@ def actualiser_statuts(etat, cfg):
                 m["id"] = discord(url + "?wait=true", "POST", complet)["id"]
             m.update(champs=champs, prochain=maintenant + 600)
         except OSError as err:
-            attente = 60
-            if isinstance(err, urllib.error.HTTPError) and err.code < 500:
-                attente = max(60, float(err.headers.get("Retry-After") or 600))
-            m.update(champs=None, prochain=maintenant + attente)
-            print(f"Statuts pas envoyés, nouvel essai dans {attente:.0f} s : {err}")
+            delai = max(60, attente(err) or 600)
+            m.update(champs=None, prochain=maintenant + delai)
+            print(f"Statuts pas envoyés, nouvel essai dans {delai:.0f} s : {err}")
 
 
 # ---------------------------------------------------------------- service
@@ -538,9 +573,15 @@ class Service:
             sauver(CONFIG, self.cfg)
         self.etat = charger(ETAT, "scores", {
             "scores": {}, "envois": [], "sauvegardes": [], "evenement": time.time_ns()})
+        for e in self.etat["scores"].values():
+            if "messages" not in e:  # avant la 1.4 : l'ancien bilan devient le premier message
+                e["messages"], e["annonce"] = [[e["bilan_id"], None]] if e["bilan_id"] else [], False
+        self.etat["envois"] = [x for x in self.etat["envois"] if x["type"] == "alerte"]
+        # Tous au démarrage : si une mise à jour change le style, les anciens messages suivent.
+        self.a_publier = {uuid for uuid, s in self.cfg["serveurs"].items() if s["scores"]}
         self.ouverts = {}  # uuid → latest.log ouvert
         self.verrou = threading.Lock()
-        self.prochain_envoi = self.prochaine_alerte = self.prochaine_version = 0
+        self.prochain_envoi = self.prochains_scores = self.prochaine_alerte = self.prochaine_version = 0
         self.publiee = None
         self.sessions = {}  # jeton → fin ; en mémoire, donc un redémarrage déconnecte
         self.echecs = {}  # adresse IP → (nombre, fin du blocage)
@@ -557,9 +598,9 @@ class Service:
             change = change or position != (e["inode"], e["position"])
             for run in runs:
                 print(f"{serveur['nom']} : run #{run['num']} terminé, {run['mort']}")
-                etat["envois"].append({"uuid": uuid, "type": "run", "texte": message_run(run, serveur["everyone"])})
             if runs:
-                self.demander_bilan(uuid)
+                self.a_publier.add(uuid)
+                e["annonce"] = serveur["everyone"]
         if time.time() >= self.prochaine_alerte:
             self.prochaine_alerte = time.time() + 15
             try:
@@ -576,10 +617,23 @@ class Service:
             sauver(ETAT, etat)
         if etat["envois"] and time.time() >= self.prochain_envoi:
             self.prochain_envoi = time.time() + envoyer(etat, cfg)
+        if self.a_publier and time.time() >= self.prochains_scores:
+            self.publier_scores()
 
-    def demander_bilan(self, uuid):
-        bilan = {"uuid": uuid, "type": "bilan"}
-        self.etat["envois"] = [x for x in self.etat["envois"] if x != bilan] + [bilan]
+    def publier_scores(self):
+        for uuid in sorted(self.a_publier):
+            url = self.cfg["serveurs"][uuid]["scores"]
+            try:
+                if url:  # sinon désactivé entre-temps
+                    synchroniser(url, self.etat["scores"][uuid])
+                self.a_publier.discard(uuid)
+            except OSError as err:
+                if delai := attente(err):
+                    self.prochains_scores = time.time() + delai
+                else:
+                    self.a_publier.discard(uuid)
+                print(f"Scores pas envoyés, {f'nouvel essai dans {delai:.0f} s' if delai else 'refusés par Discord'} : {err}")
+            sauver(ETAT, self.etat)
 
     def liste(self):
         serveurs = []
@@ -603,14 +657,14 @@ class Service:
             nouveau = importer(demande.get("archive"), f"{VOLUMES}/{uuid}/logs")
         with self.verrou:
             if nouveau:
-                nouveau["bilan_id"] = self.etat["scores"].get(uuid, {}).get("bilan_id")
+                nouveau["messages"] = self.etat["scores"].get(uuid, {}).get("messages", [])
                 self.etat["scores"][uuid] = nouveau
                 if f := self.ouverts.pop(uuid, None):
                     f.close()
             if serveur["scores"] != avant["scores"] and uuid in self.etat["scores"]:
-                self.etat["scores"][uuid]["bilan_id"] = None  # l'ancien bilan est dans un autre salon
+                self.etat["scores"][uuid]["messages"] = []  # les anciens sont dans un autre salon
             if serveur["scores"] and (nouveau or serveur["scores"] != avant["scores"]):
-                self.demander_bilan(uuid)
+                self.a_publier.add(uuid)
             if serveur["alertes"] and serveur["alertes"] != avant["alertes"]:
                 self.etat["sauvegardes"] += fichiers_sauvegarde(uuid)
                 alerter(self.etat, uuid, f"🔔 Alertes activées pour **{serveur['nom']}**")
@@ -731,7 +785,7 @@ class Page(http.server.BaseHTTPRequestHandler):
             return self.repondre(404, {"erreur": "Serveur inconnu."})
         if m[2]:
             e = importer(demande.get("archive"), f"{VOLUMES}/{m[1]}/logs")
-            self.repondre(200, {"bilan": en_texte(message_bilan(e)), "runs": [en_texte(message_run(r, False)) for r in e["runs"]]})
+            self.repondre(200, {"bilan": en_texte(carte_podium(e)), "runs": [en_texte(carte_run(r)) for r in e["runs"]]})
         else:
             self.service.regler(m[1], demande)
             self.repondre(200, self.service.liste())
