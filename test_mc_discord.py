@@ -77,6 +77,18 @@ f, runs = mcd.suivre(e, latest, None)
 assert [r["num"] for r in runs] == [4] and runs[0]["joueurs"] == {"Bob": 1200}, runs
 f.close()
 
+# --- handicaps reçus pendant un run, en partant d'un état écrit par la 1.1 ; ceux du run suivant n'y sont pas
+h = mcd.scores_neufs()
+del h["handicaps"]
+runs = mcd.lire_octets(h, (
+    srv("10:00:00", "Bob joined the game") + srv("10:00:01", "Handicap de Bob : Sourd") + srv("10:00:02", "<Bob> Handicap de Bob : Faux")
+    + srv("10:01:00", "Handicap de Bob : Crises d'épilepsie, Myopie") + srv("10:02:00", "Handicap de Bob : Sourd")
+    + reset("10:05:00", 1, "Bob drowned", "5m 0s") + srv("10:05:01", "Handicap de Bob : Muet")
+    + reset("10:06:00", 2, "Bob drowned", "1m 0s") + reset("10:07:00", 3, "Bob drowned", "1m 0s")).encode())
+assert [r["handicaps"] for r in runs] == [{"Bob": ["Sourd", "Crises d'épilepsie", "Myopie"]}, {"Bob": ["Muet"]}, {}], runs
+assert "\n👤 Bob ☠️ — 5m 00s\n♿ Sourd, Crises d'épilepsie, Myopie\n" in mcd.message_run(runs[0], False)
+assert "♿" not in mcd.message_run(runs[2], False) and "♿" not in mcd.message_run({k: v for k, v in runs[1].items() if k != "handicaps"}, False)
+
 # --- faux Discord
 recu, reponses = [], []
 
@@ -93,7 +105,7 @@ class Discord(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if code == 200:
             self.wfile.write(json.dumps({"id": str(len(recu)), "name": "test"}).encode())
-    do_GET = do_POST = do_DELETE = repondre
+    do_GET = do_POST = do_PATCH = do_DELETE = repondre
 
     def log_message(self, *a):
         pass
@@ -238,9 +250,61 @@ assert appel(f"/api/serveurs/{H}", {"nom": "HC", "everyone": False, "alertes": N
 assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None})[0] == 200
 relance = mcd.Service()
 relance.verifier("nouveau-secret", "ip")
-assert relance.cfg["serveurs"][H] == {"nom": "HC", "everyone": False, "alertes": None, "scores": base + "/scoresH"}
+assert relance.cfg["serveurs"][H] == {"nom": "HC", "everyone": False, "alertes": None, "scores": base + "/scoresH", "statuts": None}
 assert relance.cfg["serveurs"][P]["alertes"] is None and len(relance.etat["scores"][H]["runs"]) == 3
 assert os.stat(mcd.CONFIG).st_mode & 0o777 == 0o600
+
+# --- en ligne ou hors ligne : un message par salon, modifié sur place
+mcd.STATUTS = {tmp + "/absent.json", tmp + "/states.json"}
+
+
+def wings(**statuts):
+    with open(tmp + "/states.json", "w") as x:
+        json.dump({H: statuts.get("H", "running"), P: statuts["P"]}, x)
+
+
+def passage(age=0):
+    """Un passage du service, `age` secondes après le dernier message. Renvoie les demandes reçues par Discord."""
+    recu.clear()
+    for m in etat["messages"].values():
+        m["prochain"] -= age
+    mcd.actualiser_statuts(etat, cfg)
+    return [(methode, salon, corps and corps["content"]) for methode, salon, corps in recu]
+
+
+wings(P="offline")
+cfg = {"serveurs": {H: {"nom": "Hardcore", "statuts": base + "/salon"}, P: {"nom": "Prominence", "statuts": base + "/salon"},
+                    "ancien": {"nom": "réglé par la 1.1", "alertes": None, "scores": None}}}
+etat = {"messages": {}}
+[(methode, salon, texte)] = passage()
+assert (methode, salon) == ("POST", "salon") and "🟢 **Hardcore** : en ligne\n🔴 **Prominence** : hors ligne\n" in texte, texte
+assert passage() == []  # rien n'a changé
+wings(P="starting")
+[(methode, _, texte)] = passage()
+assert methode == "PATCH" and "🟡 **Prominence** : démarre\n" in texte
+wings(P="running")
+assert re.search(r"🟢 \*\*Hardcore\*\* : en ligne\n🟢 \*\*Prominence\*\* : en ligne, démarré <t:\d+:R>\n", passage()[0][2])
+assert [x[0] for x in passage(age=601)] == ["PATCH"]  # la date « Vérifié » avance même sans changement
+etat = json.loads(json.dumps(etat))
+os.utime(tmp + "/states.json", (time.time() - 300,) * 2)
+assert passage()[0][2].count("⚪") == 2  # Wings arrêté : on ne prétend pas savoir
+wings(P="running")
+reponses[:] = [404]
+assert [x[0] for x in passage()] == ["PATCH", "POST"]  # message supprimé à la main
+wings(P="offline")
+reponses[:] = [429]
+assert len(passage()) == 1 and passage() == [] and [x[0] for x in passage(age=61)] == ["PATCH"]
+cfg["serveurs"][P]["statuts"] = base + "/autre"
+assert sorted(x[:2] for x in passage()) == [("PATCH", "salon"), ("POST", "autre")]
+cfg["serveurs"][P]["statuts"] = None
+reponses[:] = [500]
+assert passage() == [("DELETE", "autre", None)] and passage() == [("DELETE", "autre", None)] and passage() == []
+assert "…alon" in appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None, "statuts": base + "/salon"})[1]
+recu.clear()
+service.prochaine_alerte = 0
+service.tour()
+assert [x[:2] for x in recu if x[1] == "salon"] == [("POST", "salon")] and json.load(open(mcd.ETAT))["messages"]
+assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None, "statuts": None})[0] == 200
 
 # --- faux GitHub et faux systemctl
 github = {}

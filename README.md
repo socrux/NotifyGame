@@ -3,9 +3,22 @@
 Notifications Discord pour des serveurs de jeu gérés par [Pelican](https://pelican.dev) sous Podman, réglées serveur par serveur sur une petite page web.
 
 - **Alertes** : démarrage, arrêt, crash, sauvegarde terminée ou ratée.
+- **En ligne ou hors ligne** : un seul message par salon, modifié sur place. Les serveurs qui ont le même webhook partagent le message.
 - **Scores** (serveurs Minecraft avec le mod HardcoreReset) : un message par run, puis un bilan unique avec les temps de jeu, les morts et les trahisons. Les anciens scores s'importent depuis un zip de sauvegarde Crafty.
 
 Chaque serveur a ses propres webhooks, donc son propre Discord.
+
+### En ligne ou hors ligne
+
+L'état vient de Wings, qui l'écrit chaque minute dans `states.json` : un changement apparaît donc en une à deux minutes. Le message est réécrit toutes les 10 minutes même sans changement. Si sa date « Vérifié » a plus de 20 minutes, c'est la machine entière (ou ce service) qui ne répond plus.
+
+### Handicaps par run
+
+Le message d'un run liste aussi les handicaps reçus par chaque joueur, si un mod les écrit dans le log du serveur sous cette forme :
+
+```
+[12:00:00] [Server thread/INFO]: Handicap de Joueur : Myopie, Muet
+```
 
 ## Installer
 
@@ -44,7 +57,7 @@ La commande affiche un nouveau mot de passe, à changer ensuite dans la page. El
 | Quoi | Où |
 | :--- | :--- |
 | Adresse d'écoute, réglages, webhooks et mot de passe haché | `/etc/mc-discord.json` (lien vers `/var/lib/mc-discord/config.json`) |
-| Historique des scores | `/var/lib/mc-discord/etat.json` |
+| Historique des scores, message des statuts | `/var/lib/mc-discord/etat.json` |
 | Journal du service | `journalctl -u mc-discord` |
 | Journal des mises à jour | `journalctl -u mc-discord-maj` |
 
@@ -77,7 +90,7 @@ Le nom doit mener à la machine. S'il n'est pas public, ajouter `tls internal` d
 python3 -B test_mc_discord.py
 ```
 
-GitHub les lance à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.1` pour `VERSION = "1.1"`). La release est créée si les tests passent.
+GitHub les lance à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.2` pour `VERSION = "1.2"`). La release est créée si les tests passent.
 
 ## Licence
 

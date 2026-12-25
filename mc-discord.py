@@ -28,13 +28,14 @@ import zipfile
 import zlib
 from collections import Counter
 
-VERSION = "1.1"
+VERSION = "1.2"
 RELEASES = "https://api.github.com/repos/socrux/NotifyGame/releases/latest"
 FICHIER = "https://github.com/socrux/NotifyGame/releases/download/v{}/mc-discord.py"
 
 PELICAN = "/srv/data/pelican" if os.path.isdir("/srv/data/pelican") else "/var/lib/pelican"
 VOLUMES = PELICAN + "/volumes"
 SAUVEGARDES = PELICAN + "/backups"
+STATUTS = {PELICAN + "/states.json", "/var/lib/pelican/states.json"}  # le second si seuls les volumes ont été déplacés
 LIEN_CONFIG = "/etc/mc-discord.json"  # mène à CONFIG : le service ne peut pas écrire dans /etc
 CONFIG = "/var/lib/mc-discord/config.json"
 ETAT = "/var/lib/mc-discord/etat.json"
@@ -44,7 +45,7 @@ EVENEMENTS = "/run/mc-discord-evenements.json"
 PROGRAMME = "/usr/local/bin/mc-discord"
 UNITES = "/etc/systemd/system/"
 ADRESSE = "127.0.0.1:8090"  # proposée à l'installation ; celle qui sert est dans CONFIG
-NON_REGLE = {"nom": None, "alertes": None, "scores": None, "everyone": True}
+NON_REGLE = {"nom": None, "alertes": None, "scores": None, "statuts": None, "everyone": True}
 SESSION = 7 * 86400  # durée d'une connexion à la page
 
 RE_LIGNE = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\] \[(.+?)/[A-Z]+\]:?\s*(.*)$")
@@ -58,7 +59,7 @@ RE_UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 def scores_neufs():
     return {
-        "runs": [], "connus": [], "temps": {}, "sessions": {}, "bloc": None,
+        "runs": [], "connus": [], "temps": {}, "sessions": {}, "handicaps": {}, "bloc": None,
         "horloge": 0, "seconde": None, "inode": None, "position": 0,
         "bilan_id": None,
     }
@@ -103,11 +104,16 @@ def lire_ligne(e, ligne):
     if fil != "Server thread" or not msg:
         return None
 
+    if m := re.fullmatch(r"Handicap de (\w+) : (.+)", msg):  # écrit par le mod handicap-par-run
+        recus = e.setdefault("handicaps", {}).setdefault(m[1], [])  # setdefault : état écrit avant la 1.2
+        recus += [h for h in m[2].split(", ") if h not in recus]
+        return None
     if m := re.fullmatch(r"WORLD RESET - run #(\d+) is over", msg):
         fini = finir_run(e) if e["bloc"] else None
         fermer_sessions(e, e["horloge"], garder=True)
-        e["bloc"] = {"num": int(m[1]), "mort": None, "duree": None, "joueurs": e["temps"]}
-        e["temps"] = {}
+        e["bloc"] = {"num": int(m[1]), "mort": None, "duree": None, "joueurs": e["temps"],
+                     "handicaps": e.get("handicaps", {})}
+        e["temps"], e["handicaps"] = {}, {}
         return fini
     if e["bloc"]:
         if m := re.fullmatch(r"Time spent on that world:\s*(.+)", msg):
@@ -190,6 +196,8 @@ def message_run(run, everyone):
     for joueur, t in par_valeur(run["joueurs"]):
         signe = " ☠️" if joueur == run["victime"] else " ⚔️" if joueur == run["tueur"] else ""
         texte += f"\n👤 {joueur}{signe} — {duree(t)}"
+        if recus := run.get("handicaps", {}).get(joueur):
+            texte += f"\n♿ {', '.join(recus)}"
     if run["tueur"]:
         texte += f"\n⚔️ **{run['victime']} assassiné·e par {run['tueur']}** — {run['mort']}"
     elif run["mort"]:
@@ -235,6 +243,14 @@ def discord(url, methode, texte=None, mentions=()):
         return json.loads(r.read() or b"{}")
 
 
+def supprimer(url, message):
+    try:
+        discord(f"{url}/messages/{message}", "DELETE")
+    except urllib.error.HTTPError as err:
+        if err.code != 404:  # déjà supprimé à la main
+            raise
+
+
 def envoyer(etat, cfg):
     """Vide la file d'envoi. Renvoie le nombre de secondes à attendre avant de réessayer."""
     while etat["envois"]:
@@ -247,11 +263,7 @@ def envoyer(etat, cfg):
             elif envoi["type"] == "bilan":  # un seul bilan dans le salon, toujours sous le dernier run
                 e = etat["scores"][envoi["uuid"]]
                 if e["bilan_id"]:
-                    try:
-                        discord(f"{url}/messages/{e['bilan_id']}", "DELETE")
-                    except urllib.error.HTTPError as err:
-                        if err.code != 404:
-                            raise
+                    supprimer(url, e["bilan_id"])
                     e["bilan_id"] = None
                 e["bilan_id"] = discord(url + "?wait=true", "POST", message_bilan(e))["id"]
             else:
@@ -322,6 +334,75 @@ def alertes_sauvegardes(etat, cfg):
                     alerter(etat, uuid, f"❌ Sauvegarde de **{serveur['nom']}** incomplète, à refaire")
             presentes.append(chemin)
     etat["sauvegardes"] = presentes
+
+
+# ---------------------------------------------------------------- en ligne ou hors ligne
+
+
+def lire_statuts():
+    """État de chaque serveur selon Wings, qui réécrit ce fichier chaque minute. Vide s'il ne le fait plus."""
+    dates = {chemin: os.path.getmtime(chemin) for chemin in STATUTS if os.path.exists(chemin)}
+    chemin = max(dates, key=dates.get, default=None)
+    if not chemin or time.time() - dates[chemin] > 180:
+        return {}
+    with open(chemin, "rb") as f:
+        return json.load(f)
+
+
+def ligne_statut(nom, statut, depuis):
+    texte, verbe = {
+        "running": ("🟢 **{}** : en ligne", ", démarré"), "offline": ("🔴 **{}** : hors ligne", ", arrêté"),
+        "starting": ("🟡 **{}** : démarre", ""), "stopping": ("🟡 **{}** : s'arrête", ""),
+    }.get(statut, ("⚪ **{}** : état inconnu", ""))
+    # Discord affiche « il y a 3 heures » et le tient à jour tout seul.
+    return texte.format(nom) + (f"{verbe} <t:{depuis}:R>" if verbe and depuis else "")
+
+
+def actualiser_statuts(etat, cfg):
+    """Un message par salon, modifié sur place, avec tous les serveurs qui partagent son webhook."""
+    vus, messages, salons = etat.setdefault("statuts", {}), etat.setdefault("messages", {}), {}
+    for uuid, serveur in cfg["serveurs"].items():
+        if serveur.get("statuts"):
+            salons.setdefault(serveur["statuts"], []).append((serveur["nom"], uuid))
+    for url in set(messages) - set(salons):
+        try:
+            if messages[url]["id"]:
+                supprimer(url, messages[url]["id"])
+        except OSError as err:  # sinon il annoncerait pour toujours le dernier état connu
+            print(f"Ancien message des statuts pas encore supprimé : {err}")
+            continue
+        del messages[url]
+    if not salons:
+        return
+    lus, maintenant = lire_statuts(), int(time.time())
+    for uuid, statut in lus.items():
+        if uuid not in vus or vus[uuid][0] != statut:
+            vus[uuid] = [statut, maintenant if uuid in vus else None]
+    for url, serveurs in salons.items():
+        texte = "📡 **ÉTAT DES SERVEURS**\n" + "".join(
+            "\n" + ligne_statut(nom, lus.get(uuid), vus.get(uuid, [None, None])[1]) for nom, uuid in sorted(serveurs))
+        m = messages.setdefault(url, {"id": None, "texte": None, "prochain": 0})
+        # Réécrit toutes les 10 min même sans changement : si toute la machine tombe, la date le montre.
+        if maintenant < m["prochain"] and (texte == m["texte"] or m["texte"] is None):
+            continue
+        complet = f"{texte}\n\n-# Vérifié <t:{maintenant}:R>. Au-delà de 20 minutes, la machine ne répond plus."
+        try:
+            if m["id"]:
+                try:
+                    discord(f"{url}/messages/{m['id']}", "PATCH", complet)
+                except urllib.error.HTTPError as err:
+                    if err.code != 404:
+                        raise
+                    m["id"] = None  # supprimé à la main : on en remet un
+            if not m["id"]:
+                m["id"] = discord(url + "?wait=true", "POST", complet)["id"]
+            m.update(texte=texte, prochain=maintenant + 600)
+        except OSError as err:
+            attente = 60
+            if isinstance(err, urllib.error.HTTPError) and err.code < 500:
+                attente = max(60, float(err.headers.get("Retry-After") or 600))
+            m.update(texte=None, prochain=maintenant + attente)
+            print(f"Statuts pas envoyés, nouvel essai dans {attente:.0f} s : {err}")
 
 
 # ---------------------------------------------------------------- service
@@ -463,6 +544,10 @@ class Service:
                 alertes_sauvegardes(etat, cfg)
             except (subprocess.SubprocessError, OSError, ValueError, KeyError) as err:
                 print(f"Alertes indisponibles : {err!r}")
+            try:
+                actualiser_statuts(etat, cfg)
+            except (OSError, ValueError) as err:  # lu pendant que Wings l'écrivait : le prochain tour est dans 15 s
+                print(f"Statuts illisibles : {err!r}")
             change = True
         if change:
             sauver(ETAT, etat)
@@ -482,14 +567,14 @@ class Service:
                 "mod": bool(glob.glob(f"{VOLUMES}/{uuid}/mods/hardcorereset*.jar")),
                 "historique": len(self.etat["scores"][uuid]["runs"]) if uuid in self.etat["scores"] else None,
                 # l'adresse complète permet d'écrire dans le salon : elle ne sort jamais d'ici
-                **{quoi: s[quoi] and "…" + s[quoi][-4:] for quoi in ("alertes", "scores")}})
+                **{quoi: s.get(quoi) and "…" + s[quoi][-4:] for quoi in ("alertes", "scores", "statuts")}})
         return serveurs
 
     def regler(self, uuid, demande):
         avant = self.cfg["serveurs"].get(uuid, NON_REGLE)
         serveur = {"nom": str(demande.get("nom") or "").strip()[:80] or uuid[:8], "everyone": bool(demande.get("everyone"))}
-        for quoi in ("alertes", "scores"):
-            serveur[quoi] = verifier_webhook(quoi, demande.get(quoi), avant[quoi])
+        for quoi in ("alertes", "scores", "statuts"):
+            serveur[quoi] = verifier_webhook(quoi, demande.get(quoi), avant.get(quoi))
         nouveau = None
         if serveur["scores"] and (demande.get("archive") or uuid not in self.etat["scores"]):
             nouveau = importer(demande.get("archive"), f"{VOLUMES}/{uuid}/logs")
@@ -997,6 +1082,10 @@ HTML = TETE + """<main>
     <label class="case"><input type="checkbox" name="alertes"><span>Alertes du serveur<small>Démarrage, arrêt, crash, sauvegarde terminée ou ratée</small></span></label>
     <div class="detail d-alertes"><label>Webhook du salon<input type="url" name="url-alertes" autocomplete="off"></label></div>
   </div>
+  <div class="option">
+    <label class="case"><input type="checkbox" name="statuts"><span>En ligne ou hors ligne<small>Un seul message, toujours à jour. Mieux dans un salon à part, où personne n'écrit. Avec le même webhook, plusieurs serveurs partagent le message.</small></span></label>
+    <div class="detail d-statuts"><label>Webhook du salon<input type="url" name="url-statuts" autocomplete="off"></label></div>
+  </div>
   <div class="option o-scores">
     <label class="case"><input type="checkbox" name="scores"><span>Scores des runs<small class="infos"></small></span></label>
     <div class="detail d-scores">
@@ -1021,7 +1110,7 @@ function carte(s) {
   c.everyone.checked = s.everyone;
   f.querySelector('.o-scores').hidden = !s.mod && !s.scores;
   f.querySelector('.infos').textContent = s.historique === null ? 'Temps de jeu, morts et trahisons (mod HardcoreReset)' : s.historique + ' runs enregistrés';
-  for (const quoi of ['alertes', 'scores']) {
+  for (const quoi of ['alertes', 'scores', 'statuts']) {
     c[quoi].checked = !!s[quoi];
     c['url-' + quoi].placeholder = s[quoi] ? 'Déjà enregistré (' + s[quoi] + '), vide = garder' : 'https://discord.com/api/webhooks/…';
     const montrer = () => f.querySelector('.d-' + quoi).hidden = !c[quoi].checked;
@@ -1035,7 +1124,8 @@ function carte(s) {
   });
   f.onsubmit = ev => { ev.preventDefault(); agir(f, 'Enregistrement…', async () => {
     const liste = await api('/serveurs/' + s.uuid, {nom: c.nom.value, everyone: c.everyone.checked, archive: c.archive.value.trim(),
-      alertes: c.alertes.checked ? c['url-alertes'].value : null, scores: c.scores.checked ? c['url-scores'].value : null});
+      alertes: c.alertes.checked ? c['url-alertes'].value : null, scores: c.scores.checked ? c['url-scores'].value : null,
+      statuts: c.statuts.checked ? c['url-statuts'].value : null});
     const neuve = carte(liste.find(x => x.uuid === s.uuid)), e = neuve.querySelector('[role=status]');
     f.replaceWith(neuve);
     e.className = 'ok'; e.textContent = 'Enregistré.';
