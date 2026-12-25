@@ -90,7 +90,7 @@ Le nom doit mener à la machine. S'il n'est pas public, ajouter `tls internal` d
 python3 -B test_mc_discord.py
 ```
 
-GitHub les lance à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.2` pour `VERSION = "1.2"`). La release est créée si les tests passent.
+GitHub les lance à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.3` pour `VERSION = "1.3"`). La release est créée si les tests passent.
 
 ## Licence
 

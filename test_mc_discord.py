@@ -86,11 +86,26 @@ runs = mcd.lire_octets(h, (
     + reset("10:05:00", 1, "Bob drowned", "5m 0s") + srv("10:05:01", "Handicap de Bob : Muet")
     + reset("10:06:00", 2, "Bob drowned", "1m 0s") + reset("10:07:00", 3, "Bob drowned", "1m 0s")).encode())
 assert [r["handicaps"] for r in runs] == [{"Bob": ["Sourd", "Crises d'épilepsie", "Myopie"]}, {"Bob": ["Muet"]}, {}], runs
-assert "\n👤 Bob ☠️ — 5m 00s\n♿ Sourd, Crises d'épilepsie, Myopie\n" in mcd.message_run(runs[0], False)
-assert "♿" not in mcd.message_run(runs[2], False) and "♿" not in mcd.message_run({k: v for k, v in runs[1].items() if k != "handicaps"}, False)
+assert mcd.message_run(runs[0], False)["embeds"][0]["fields"] == [
+    {"name": "☠️ Bob", "value": "⏳ 5m 00s\n♿ Sourd\n♿ Crises d'épilepsie\n♿ Myopie", "inline": True}]
+for run in (runs[2], {k: v for k, v in runs[1].items() if k != "handicaps"}):
+    assert "♿" not in mcd.en_texte(mcd.message_run(run, False))
 
 # --- faux Discord
 recu, reponses = [], []
+
+
+def verifier_limites(message):
+    """Celles de Discord, qui refuse tout le message si une seule est dépassée."""
+    assert len(message["content"]) <= 2000 and (message["content"] or message["embeds"])
+    for c in message.get("embeds", []):
+        assert 1 <= len(c["title"]) <= 256 and len(c["description"]) <= 4096 and len(c["fields"]) <= 25, c
+        assert all(1 <= len(x["name"]) <= 256 and 1 <= len(x["value"]) <= 1024 for x in c["fields"]), c
+        assert len(c["title"] + c["description"]) + sum(len(x["name"] + x["value"]) for x in c["fields"]) <= 6000, c
+
+
+def texte(message):
+    return mcd.en_texte(message) if "embeds" in message else message["content"]
 
 
 class Discord(http.server.BaseHTTPRequestHandler):
@@ -99,6 +114,12 @@ class Discord(http.server.BaseHTTPRequestHandler):
         code = reponses.pop(0) if reponses else 200
         salon = self.path.split("/")[1].split("?")[0]
         recu.append((self.command, salon, json.loads(corps) if corps else None))
+        if corps:
+            try:
+                verifier_limites(recu[-1][2])
+            except AssertionError as err:
+                print("Message que Discord refuserait :", err)
+                code = 400
         self.send_response(code)
         if code == 429:
             self.send_header("Retry-After", "7")
@@ -133,7 +154,17 @@ etat["envois"] = [{"uuid": H, "type": "alerte", "texte": "x"}]
 coupe = {"serveurs": {H: {**cfg["serveurs"][H], "alertes": "http://127.0.0.1:1/w"}}}
 assert mcd.envoyer(etat, coupe) == 30 and len(etat["envois"]) == 1
 assert mcd.envoyer(etat, {"serveurs": {}}) == 0 and not etat["envois"]
-assert mcd.message_run(r2, True).startswith("@everyone 🚨") and mcd.message_run(r2, False).startswith("🚨")
+carte = mcd.message_run(r2, True)
+assert carte["content"].startswith("@everyone 🚨") and mcd.message_run(r2, False)["content"].startswith("🚨")
+assert carte["embeds"][0]["title"] == "⚔️ Bob assassiné·e par Alice" and "using [Épée]" in carte["embeds"][0]["description"]
+assert [x["name"] for x in carte["embeds"][0]["fields"]] == ["⚔️ Alice", "☠️ Bob"], carte
+foule = {f"Joueur_tres_long_{i}": 9999 - i for i in range(60)}  # démesuré, vide : toujours accepté par Discord
+for run in ({**r2, "joueurs": foule, "handicaps": {j: ["Désorientation spatiale"] * 67 for j in foule}},
+            {"num": 1, "mort": None, "duree": None, "victime": None, "tueur": None, "joueurs": {}},
+            {**r1, "mort": "x" * 900, "joueurs": {"Bob": 5}, "handicaps": {"Bob": [f"Handicap {i}" for i in range(67)]}}):
+    verifier_limites(mcd.message_run(run, True))
+    verifier_limites(mcd.message_bilan({"temps": foule, "runs": [{**run, "victime": j} for j in foule]}))
+verifier_limites(mcd.message_bilan(mcd.scores_neufs()))
 os.remove(mcd.ETAT)
 
 # --- le service complet, réglé par la page web : deux serveurs, deux Discord
@@ -213,14 +244,15 @@ assert appel(f"/api/serveurs/{H}", {"nom": "x"}, genre="text/plain")[0] == 400  
 assert "webhook des alertes" in appel(f"/api/serveurs/{P}", {"nom": "P", "alertes": "", "scores": None})[1]
 assert "pas une adresse" in appel(f"/api/serveurs/{P}", {"nom": "P", "alertes": "http://192.168.1.1/x", "scores": None})[1]
 assert "zip" in appel(f"/api/serveurs/{H}/apercu", {"archive": "/inexistant.zip"})[1]
-assert "Runs terminés : **2**" in appel(f"/api/serveurs/{H}/apercu", {"archive": archive})[1] and not service.etat["scores"]
+assert "Runs terminés : **2**\\n" in appel(f"/api/serveurs/{H}/apercu", {"archive": archive})[1] and not service.etat["scores"]
 
 code, reponse = appel(f"/api/serveurs/{H}", {"nom": "Hardcore", "everyone": True, "alertes": None, "scores": base + "/scoresH", "archive": archive})
 assert code == 200 and "scoresH" not in reponse and "…resH" in reponse, reponse  # l'adresse complète ne ressort pas
 assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": base + "/alertesP", "scores": None})[0] == 200
 recu.clear()
 service.tour()
-assert [(r[1], r[2]["content"][:20]) for r in recu] == [("scoresH", "📊 **BILAN DES RUNS**"[:20]), ("alertesP", "🔔 Alertes activées p")], recu
+assert [(r[1], texte(r[2]).split("\n")[0]) for r in recu] == [
+    ("scoresH", "📊 BILAN DES RUNS"), ("alertesP", "🔔 Alertes activées pour **Prominence**")], recu
 
 with open(journal, "a") as x:
     x.write(reset("20:30:10", 3, "Alice was blown up by Creeper", "30m 0s"))
@@ -238,8 +270,8 @@ service.prochaine_alerte = 0
 service.tour()
 service.prochaine_alerte = 0
 service.tour()  # rien ne sort deux fois
-textes = [(r[1], (r[2] or {}).get("content", "").split("\n")[0]) for r in recu if r[0] == "POST"]
-assert textes[:2] == [("scoresH", "@everyone 🚨 **WORLD RESET — Run #3**"), ("scoresH", "📊 **BILAN DES RUNS**")], textes
+textes = [(r[1], texte(r[2]).split("\n")[0]) for r in recu if r[0] == "POST"]
+assert textes[:2] == [("scoresH", "@everyone 🚨 **WORLD RESET — Run #3**"), ("scoresH", "📊 BILAN DES RUNS")], textes
 assert sorted(textes[2:]) == sorted([
     ("alertesP", "🟢 **Prominence** démarre"), ("alertesP", "🔴 **Prominence** est arrêté"),
     ("alertesP", "💥 **Prominence** s'est arrêté brutalement (code 137 : arrêt forcé ou manque de mémoire)"),
@@ -264,30 +296,36 @@ def wings(**statuts):
 
 
 def passage(age=0):
-    """Un passage du service, `age` secondes après le dernier message. Renvoie les demandes reçues par Discord."""
+    """Un passage du service, `age` secondes après le dernier message. Renvoie (méthode, salon, couleur, texte) par demande."""
     recu.clear()
     for m in etat["messages"].values():
         m["prochain"] -= age
     mcd.actualiser_statuts(etat, cfg)
-    return [(methode, salon, corps and corps["content"]) for methode, salon, corps in recu]
+    return [(methode, salon, corps and corps["embeds"][0]["color"], corps and texte(corps)) for methode, salon, corps in recu]
 
 
 wings(P="offline")
 cfg = {"serveurs": {H: {"nom": "Hardcore", "statuts": base + "/salon"}, P: {"nom": "Prominence", "statuts": base + "/salon"},
                     "ancien": {"nom": "réglé par la 1.1", "alertes": None, "scores": None}}}
 etat = {"messages": {}}
-[(methode, salon, texte)] = passage()
-assert (methode, salon) == ("POST", "salon") and "🟢 **Hardcore** : en ligne\n🔴 **Prominence** : hors ligne\n" in texte, texte
+[(methode, salon, couleur, vu)] = passage()
+assert (methode, salon, couleur) == ("POST", "salon", mcd.ORANGE) and vu.endswith("🟢 Hardcore\n**En ligne**\n\n🔴 Prominence\n**Hors ligne**"), vu
 assert passage() == []  # rien n'a changé
 wings(P="starting")
-[(methode, _, texte)] = passage()
-assert methode == "PATCH" and "🟡 **Prominence** : démarre\n" in texte
+[(methode, _, _, vu)] = passage()
+assert methode == "PATCH" and "🟡 Prominence\n**Démarre…**" in vu
 wings(P="running")
-assert re.search(r"🟢 \*\*Hardcore\*\* : en ligne\n🟢 \*\*Prominence\*\* : en ligne, démarré <t:\d+:R>\n", passage()[0][2])
+[(_, _, couleur, vu)] = passage()
+assert couleur == mcd.VERT and re.search(r"🟢 Prominence\n\*\*En ligne\*\*\ndémarré <t:\d+:R>$", vu), vu
 assert [x[0] for x in passage(age=601)] == ["PATCH"]  # la date « Vérifié » avance même sans changement
 etat = json.loads(json.dumps(etat))
+assert passage() == []
+[m] = etat["messages"].values()
+m["texte"] = m.pop("champs")
+assert [x[0] for x in passage()] == ["PATCH"]  # le message de la 1.2 prend le nouveau style sans attendre
 os.utime(tmp + "/states.json", (time.time() - 300,) * 2)
-assert passage()[0][2].count("⚪") == 2  # Wings arrêté : on ne prétend pas savoir
+[(_, _, couleur, vu)] = passage()
+assert couleur == mcd.GRIS and vu.count("⚪") == 2  # Wings arrêté : on ne prétend pas savoir
 wings(P="running")
 reponses[:] = [404]
 assert [x[0] for x in passage()] == ["PATCH", "POST"]  # message supprimé à la main
@@ -298,7 +336,7 @@ cfg["serveurs"][P]["statuts"] = base + "/autre"
 assert sorted(x[:2] for x in passage()) == [("PATCH", "salon"), ("POST", "autre")]
 cfg["serveurs"][P]["statuts"] = None
 reponses[:] = [500]
-assert passage() == [("DELETE", "autre", None)] and passage() == [("DELETE", "autre", None)] and passage() == []
+assert [passage(), passage(), passage()] == [[("DELETE", "autre", None, None)]] * 2 + [[]]
 assert "…alon" in appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None, "statuts": base + "/salon"})[1]
 recu.clear()
 service.prochaine_alerte = 0

@@ -28,7 +28,7 @@ import zipfile
 import zlib
 from collections import Counter
 
-VERSION = "1.2"
+VERSION = "1.3"
 RELEASES = "https://api.github.com/repos/socrux/NotifyGame/releases/latest"
 FICHIER = "https://github.com/socrux/NotifyGame/releases/download/v{}/mc-discord.py"
 
@@ -47,6 +47,7 @@ UNITES = "/etc/systemd/system/"
 ADRESSE = "127.0.0.1:8090"  # proposée à l'installation ; celle qui sert est dans CONFIG
 NON_REGLE = {"nom": None, "alertes": None, "scores": None, "statuts": None, "everyone": True}
 SESSION = 7 * 86400  # durée d'une connexion à la page
+VERT, ORANGE, ROUGE, VIOLET, OR, GRIS = 0x2ECC71, 0xE67E22, 0xE74C3C, 0x9B59B6, 0xF1C40F, 0x95A5A6
 
 RE_LIGNE = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\] \[(.+?)/[A-Z]+\]:?\s*(.*)$")
 RE_COULEUR = re.compile(r"§.")
@@ -189,20 +190,38 @@ def par_valeur(d):
     return sorted(d.items(), key=lambda kv: -kv[1])
 
 
+def champ(nom, lignes, limite=1024):
+    """Un cadre d'une carte Discord, qui refuse les textes vides ou trop longs."""
+    texte = "\n".join(lignes) or "—"
+    if len(texte) > limite:
+        texte = texte[:limite - 2].rsplit("\n", 1)[0] + "\n…"
+    return {"name": nom, "value": texte, "inline": True}
+
+
+def carte(titre, description, couleur, champs, contenu=""):
+    return {"content": contenu, "embeds": [
+        {"title": titre[:256], "description": description, "color": couleur, "fields": champs[:25]}]}
+
+
 def message_run(run, everyone):
-    texte = f"{'@everyone ' if everyone else ''}🚨 **WORLD RESET — Run #{run['num']}**"
-    if run["duree"]:
-        texte += f"\n⏱️ Temps survécu : **{run['duree']}**"
-    for joueur, t in par_valeur(run["joueurs"]):
-        signe = " ☠️" if joueur == run["victime"] else " ⚔️" if joueur == run["tueur"] else ""
-        texte += f"\n👤 {joueur}{signe} — {duree(t)}"
-        if recus := run.get("handicaps", {}).get(joueur):
-            texte += f"\n♿ {', '.join(recus)}"
+    # Le titre reste hors de la carte : c'est lui qu'on lit dans la notification du téléphone.
+    contenu = f"{'@everyone ' if everyone else ''}🚨 **WORLD RESET — Run #{run['num']}**"
+    description = f"⏱️ Temps survécu : **{run['duree'] or 'inconnu'}**"
     if run["tueur"]:
-        texte += f"\n⚔️ **{run['victime']} assassiné·e par {run['tueur']}** — {run['mort']}"
-    elif run["mort"]:
-        texte += f"\n💀 {run['mort']}"
-    return texte
+        titre, couleur = f"⚔️ {run['victime']} assassiné·e par {run['tueur']}", VIOLET
+        description = f"> {run['mort']}\n{description}"
+    else:
+        titre, couleur = f"💀 {run['mort'] or 'Mort inconnue'}", ROUGE
+    champs = []
+    for joueur, t in par_valeur(run["joueurs"]):
+        signe = "☠️" if joueur == run["victime"] else "⚔️" if joueur == run["tueur"] else "👤"
+        recus = [f"♿ {h}" for h in run.get("handicaps", {}).get(joueur, [])]
+        champs.append(champ(f"{signe} {joueur}", [f"⏳ {duree(t)}", *recus], min(1024, 5000 // len(run["joueurs"]))))
+    return carte(titre, description, couleur, champs, contenu)
+
+
+def classement(paires):
+    return [f"{'🥇🥈🥉'[i] if i < 3 else f'**{i + 1}.**'} **{joueur}** · {valeur}" for i, (joueur, valeur) in enumerate(paires)]
 
 
 def message_bilan(e):
@@ -212,29 +231,31 @@ def message_bilan(e):
     morts = Counter(r["victime"] for r in e["runs"] if r["victime"])
     trahisons = sum(1 for r in e["runs"] if r["tueur"])
 
-    texte = "📊 **BILAN DES RUNS**"
-    texte += f"\n🪦 Runs terminés : **{len(e['runs'])}**"
-    texte += f"\n🏆 Temps de jeu total : **{duree(sum(totaux.values()))}**\n"
-    for joueur, t in par_valeur(totaux):
-        texte += f"\n👤 {joueur} — {duree(t)}"
-    texte += "\n\n☠️ **CLASSEMENT DES MORTS**"
-    for i, (joueur, n) in enumerate(par_valeur(morts)):
-        rang = "🥇🥈🥉"[i] if i < 3 else f"**{i + 1}.**"
-        texte += f"\n{rang} {joueur} — **{n} mort{'s' if n > 1 else ''}**"
+    texte = f"🪦 Runs terminés : **{len(e['runs'])}**\n⏳ Temps de jeu total : **{duree(sum(totaux.values()))}**"
     if trahisons:
-        texte += f"\n\n⚔️ Trahisons recensées : **{trahisons}**"
-    return texte
+        texte += f"\n⚔️ Trahisons : **{trahisons}**"
+    return carte("📊 BILAN DES RUNS", texte, OR, [
+        champ("🏆 Temps de jeu", classement((j, duree(t)) for j, t in par_valeur(totaux))),
+        champ("☠️ Morts", classement((j, f"{n} mort{'s' if n > 1 else ''}") for j, n in par_valeur(morts)))])
+
+
+def en_texte(message):
+    """La même carte en texte simple, pour l'aperçu de la page."""
+    c = message["embeds"][0]
+    return "\n".join(filter(None, [message["content"], c["title"], c["description"], *(
+        f"\n{x['name']}\n{x['value']}" for x in c["fields"])]))
 
 
 # ---------------------------------------------------------------- Discord
 
 
-def discord(url, methode, texte=None, mentions=()):
+def discord(url, methode, message=None, mentions=()):
+    """`message` : un texte simple, ou une carte."""
     corps = None
-    if texte is not None:
-        if len(texte) > 1900:
-            texte = texte[:1897] + "..."
-        corps = json.dumps({"content": texte, "allowed_mentions": {"parse": list(mentions)}}).encode()
+    if message is not None:
+        if isinstance(message, str):
+            message = {"content": message if len(message) <= 1900 else message[:1897] + "..."}
+        corps = json.dumps({**message, "allowed_mentions": {"parse": list(mentions)}}).encode()
     requete = urllib.request.Request(url, data=corps, method=methode, headers={
         "Content-Type": "application/json",
         "User-Agent": "MinecraftStatsBot/2.0",  # Discord refuse celui de Python (HTTP 403)
@@ -349,13 +370,13 @@ def lire_statuts():
         return json.load(f)
 
 
-def ligne_statut(nom, statut, depuis):
-    texte, verbe = {
-        "running": ("🟢 **{}** : en ligne", ", démarré"), "offline": ("🔴 **{}** : hors ligne", ", arrêté"),
-        "starting": ("🟡 **{}** : démarre", ""), "stopping": ("🟡 **{}** : s'arrête", ""),
-    }.get(statut, ("⚪ **{}** : état inconnu", ""))
+def champ_statut(nom, statut, depuis):
+    signe, texte, verbe = {
+        "running": ("🟢", "En ligne", "démarré"), "offline": ("🔴", "Hors ligne", "arrêté"),
+        "starting": ("🟡", "Démarre…", None), "stopping": ("🟡", "S'arrête…", None),
+    }.get(statut, ("⚪", "État inconnu", None))
     # Discord affiche « il y a 3 heures » et le tient à jour tout seul.
-    return texte.format(nom) + (f"{verbe} <t:{depuis}:R>" if verbe and depuis else "")
+    return champ(f"{signe} {nom}", [f"**{texte}**"] + ([f"{verbe} <t:{depuis}:R>"] if verbe and depuis else []))
 
 
 def actualiser_statuts(etat, cfg):
@@ -379,13 +400,15 @@ def actualiser_statuts(etat, cfg):
         if uuid not in vus or vus[uuid][0] != statut:
             vus[uuid] = [statut, maintenant if uuid in vus else None]
     for url, serveurs in salons.items():
-        texte = "📡 **ÉTAT DES SERVEURS**\n" + "".join(
-            "\n" + ligne_statut(nom, lus.get(uuid), vus.get(uuid, [None, None])[1]) for nom, uuid in sorted(serveurs))
-        m = messages.setdefault(url, {"id": None, "texte": None, "prochain": 0})
+        champs = [champ_statut(nom, lus.get(uuid), vus.get(uuid, [None, None])[1]) for nom, uuid in sorted(serveurs)]
+        en_ligne = [lus.get(uuid) == "running" for _, uuid in serveurs]
+        couleur = GRIS if not lus else VERT if all(en_ligne) else ORANGE if any(en_ligne) else ROUGE
+        m = messages.setdefault(url, {"id": None, "champs": None, "prochain": 0})
         # Réécrit toutes les 10 min même sans changement : si toute la machine tombe, la date le montre.
-        if maintenant < m["prochain"] and (texte == m["texte"] or m["texte"] is None):
+        if maintenant < m["prochain"] and m.get("champs", ()) in (None, champs):  # () : message écrit par la 1.2
             continue
-        complet = f"{texte}\n\n-# Vérifié <t:{maintenant}:R>. Au-delà de 20 minutes, la machine ne répond plus."
+        complet = carte("📡 ÉTAT DES SERVEURS", f"Vérifié <t:{maintenant}:R>\n-# Au-delà de 20 minutes, la machine ne répond plus.",
+                        couleur, champs)
         try:
             if m["id"]:
                 try:
@@ -396,12 +419,12 @@ def actualiser_statuts(etat, cfg):
                     m["id"] = None  # supprimé à la main : on en remet un
             if not m["id"]:
                 m["id"] = discord(url + "?wait=true", "POST", complet)["id"]
-            m.update(texte=texte, prochain=maintenant + 600)
+            m.update(champs=champs, prochain=maintenant + 600)
         except OSError as err:
             attente = 60
             if isinstance(err, urllib.error.HTTPError) and err.code < 500:
                 attente = max(60, float(err.headers.get("Retry-After") or 600))
-            m.update(texte=None, prochain=maintenant + attente)
+            m.update(champs=None, prochain=maintenant + attente)
             print(f"Statuts pas envoyés, nouvel essai dans {attente:.0f} s : {err}")
 
 
@@ -708,7 +731,7 @@ class Page(http.server.BaseHTTPRequestHandler):
             return self.repondre(404, {"erreur": "Serveur inconnu."})
         if m[2]:
             e = importer(demande.get("archive"), f"{VOLUMES}/{m[1]}/logs")
-            self.repondre(200, {"bilan": message_bilan(e), "runs": [message_run(r, False) for r in e["runs"]]})
+            self.repondre(200, {"bilan": en_texte(message_bilan(e)), "runs": [en_texte(message_run(r, False)) for r in e["runs"]]})
         else:
             self.service.regler(m[1], demande)
             self.repondre(200, self.service.liste())
