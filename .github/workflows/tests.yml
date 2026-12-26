@@ -30,6 +30,6 @@ jobs:
           persist-credentials: false
       - name: L'étiquette doit porter la version du programme
         run: grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\"" mc-discord.py
-      - run: gh release create "$GITHUB_REF_NAME" mc-discord.py --verify-tag --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" mc-discord.py minecraft/notifygame-stats.jar --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scores HardcoreReset et alertes des serveurs Pelican, publiés sur Discord.
+"""Alertes, statuts et scores des serveurs de jeu Pelican, publiés sur Discord.
 
 Installer ou mettre à jour :  sudo python3 mc-discord.py install
 Mot de passe oublié :         sudo mc-discord mot-de-passe
@@ -23,12 +23,13 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 import zlib
 from collections import Counter
 
-VERSION = "1.4"
+VERSION = "1.5"
 RELEASES = "https://api.github.com/repos/socrux/NotifyGame/releases/latest"
 FICHIER = "https://github.com/socrux/NotifyGame/releases/download/v{}/mc-discord.py"
 
@@ -40,14 +41,25 @@ LIEN_CONFIG = "/etc/mc-discord.json"  # mène à CONFIG : le service ne peut pas
 CONFIG = "/var/lib/mc-discord/config.json"
 ETAT = "/var/lib/mc-discord/etat.json"
 DEMANDE = "/var/lib/mc-discord/maj-demandee"
+RELEVES = "/var/lib/mc-discord/releves"  # statistiques brutes de chaque run : de quoi enrichir les anciennes cartes plus tard
 RESULTAT = "/var/lib/mc-discord-maj/resultat.json"
 EVENEMENTS = "/run/mc-discord-evenements.json"
 PROGRAMME = "/usr/local/bin/mc-discord"
 UNITES = "/etc/systemd/system/"
 ADRESSE = "127.0.0.1:8090"  # proposée à l'installation ; celle qui sert est dans CONFIG
-NON_REGLE = {"nom": None, "alertes": None, "scores": None, "statuts": None, "everyone": True}
+NON_REGLE = {"nom": None, "jeu": None, "alertes": None, "scores": None, "statuts": None, "everyone": True}
 SESSION = 7 * 86400  # durée d'une connexion à la page
 VERT, ORANGE, ROUGE, VIOLET, OR, GRIS = 0x2ECC71, 0xE67E22, 0xE74C3C, 0x9B59B6, 0xF1C40F, 0x95A5A6
+# Alertes et statuts marchent pour tous les jeux ; seul Minecraft a des infos à lui (les scores). Les fichiers servent à deviner le jeu.
+JEUX = {
+    "minecraft": ("Minecraft", ["server.properties", "eula.txt"]),
+    "core-keeper": ("Core Keeper", ["CoreKeeperServer*"]),
+    "valheim": ("Valheim", ["valheim_server*"]),
+    "satisfactory": ("Satisfactory", ["FactoryServer*"]),
+}
+CARTES = 10  # au plus dans un message Discord
+TETES = "https://minotar.net/helm/{}/64.png"  # chargée par Discord, pas par ce service ; tête par défaut si le pseudo est inconnu
+LECTURE = 1  # à augmenter quand lire_ligne note quelque chose de plus : les logs sont relus pour compléter les anciennes runs
 
 RE_LIGNE = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\] \[(.+?)/[A-Z]+\]:?\s*(.*)$")
 RE_COULEUR = re.compile(r"§.")
@@ -60,17 +72,36 @@ RE_UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 def scores_neufs():
     return {
-        "runs": [], "connus": [], "temps": {}, "sessions": {}, "handicaps": {}, "bloc": None,
-        "horloge": 0, "seconde": None, "inode": None, "position": 0,
+        "runs": [], "connus": [], "bloc": None, "lecture": LECTURE,
+        "temps": {}, "sessions": {}, "handicaps": {}, "progres": {}, "lieux": {}, "actif": 0, "debut": None,  # run en cours
+        "horloge": 0, "seconde": None, "minuit": None, "inode": None, "position": 0,
         "messages": [], "annonce": False,  # [identifiant, empreinte] de chaque message du salon
         "bilan_id": None,  # avant la 1.4 ; gardé pour pouvoir y revenir
     }
+
+
+def minuit(instant):
+    """Le début de la journée : chaque fichier de log ne couvre qu'un jour, à l'heure de la machine."""
+    return int(time.mktime((*time.localtime(instant)[:3], 0, 0, 0, 0, 0, -1)))
 
 
 def fermer_sessions(e, fin, garder=False):
     for joueur, debut in e["sessions"].items():
         e["temps"][joueur] = e["temps"].get(joueur, 0) + max(0, fin - debut)
     e["sessions"] = {j: fin for j in e["sessions"]} if garder else {}
+
+
+def cle_run(run):
+    return run["num"], run["mort"], run["duree"]
+
+
+def completer(runs, sources):
+    """Ajoute à des runs déjà connus les informations qui leur manquent, sans rien remplacer."""
+    connus = {cle_run(r): r for r in sources}
+    for run in runs:
+        for cle, valeur in connus.get(cle_run(run), {}).items():
+            if not run.get(cle):
+                run[cle] = valeur
 
 
 def finir_run(e):
@@ -81,7 +112,8 @@ def finir_run(e):
     run["victime"] = premier if premier in e["connus"] else None
     par = re.search(r"\b(?:by|par) (\w+)", mort)
     run["tueur"] = par[1] if run["victime"] and par and par[1] in e["connus"] and par[1] != premier else None
-    if any((r["num"], r["mort"], r["duree"]) == (run["num"], run["mort"], run["duree"]) for r in e["runs"]):
+    run["lieu"] = run.pop("lieux", {}).get(run["victime"])
+    if any(cle_run(r) == cle_run(run) for r in e["runs"]):
         return None
     e["runs"].append(run)
     return run
@@ -99,6 +131,8 @@ def lire_ligne(e, ligne):
         # Écart le plus court : passe minuit, et tolère deux lignes écrites dans le désordre.
         e["horloge"] += (seconde - e["seconde"] + 43200) % 86400 - 43200
     e["seconde"] = seconde
+    if e["sessions"] and fil != "main":  # le monde n'avance que s'il y a quelqu'un
+        e["actif"] += e["horloge"] - avant
 
     if fil == "main":  # ce fil n'écrit qu'au démarrage : après un crash, personne n'a « left the game »
         fermer_sessions(e, avant)
@@ -107,15 +141,22 @@ def lire_ligne(e, ligne):
         return None
 
     if m := re.fullmatch(r"Handicap de (\w+) : (.+)", msg):  # écrit par le mod handicap-par-run
-        recus = e.setdefault("handicaps", {}).setdefault(m[1], [])  # setdefault : état écrit avant la 1.2
+        recus = e["handicaps"].setdefault(m[1], [])
         recus += [h for h in m[2].split(", ") if h not in recus]
+        return None
+    if m := re.fullmatch(r"Mort de (\w+) : (\w+) (-?\d+) (-?\d+) (-?\d+) niveau (\d+)", msg):  # par le mod notifygame-stats
+        e["lieux"].setdefault(m[1], [m[2], *map(int, m.groups()[2:])])
+        return None
+    if m := re.fullmatch(r"(\w+) has (?:made the advancement|reached the goal|completed the challenge) \[(.+)\]", msg):
+        e["progres"].setdefault(m[1], {}).setdefault(m[2], int(e["actif"]))
         return None
     if m := re.fullmatch(r"WORLD RESET - run #(\d+) is over", msg):
         fini = finir_run(e) if e["bloc"] else None
         fermer_sessions(e, e["horloge"], garder=True)
-        e["bloc"] = {"num": int(m[1]), "mort": None, "duree": None, "joueurs": e["temps"],
-                     "handicaps": e.get("handicaps", {})}
-        e["temps"], e["handicaps"] = {}, {}
+        instant = None if e["minuit"] is None else e["minuit"] + seconde
+        e["bloc"] = {"num": int(m[1]), "mort": None, "duree": None, "joueurs": e["temps"], "debut": e["debut"], "fin": instant,
+                     **{cle: e[cle] for cle in ("handicaps", "progres", "lieux")}}
+        e.update(temps={}, handicaps={}, progres={}, lieux={}, actif=0, debut=instant)
         return fini
     if e["bloc"]:
         if m := re.fullmatch(r"Time spent on that world:\s*(.+)", msg):
@@ -165,6 +206,7 @@ def suivre(e, chemin, f):
             st = os.fstat(f.fileno())
             if st.st_ino != e["inode"] or st.st_size < e["position"]:
                 e["inode"], e["position"] = st.st_ino, 0
+            e["minuit"] = minuit(st.st_mtime)
             f.seek(e["position"])
         try:
             st = os.stat(chemin)
@@ -178,7 +220,112 @@ def suivre(e, chemin, f):
         f = None
 
 
+# ---------------------------------------------------------------- statistiques de Minecraft
+
+
+def relever(uuid):
+    """Le run en cours, sa graine, et les statistiques des joueurs, que Minecraft cumule depuis la création du serveur."""
+    etats = glob.glob(f"{VOLUMES}/{uuid}/*/hardcorereset_state.txt")
+    if not etats:  # HardcoreReset ne l'écrit qu'à la première mort
+        return None
+    etat = max(etats, key=os.path.getmtime)
+    with open(etat, encoding="utf-8") as f:
+        num, graine = f.read().split(":")[:2]
+    with open(f"{VOLUMES}/{uuid}/usercache.json", encoding="utf-8") as f:
+        noms = {j["uuid"]: j["name"] for j in json.load(f)}
+    joueurs, dates = {}, {}
+    for chemin in glob.glob(os.path.dirname(etat) + "/players/stats/*.json"):
+        if nom := noms.get(os.path.basename(chemin)[:-5]):
+            dates[nom] = os.path.getmtime(chemin)
+            with open(chemin, encoding="utf-8") as f:
+                joueurs[nom] = json.load(f)["stats"]
+    return {"num": int(num), "graine": str(int(graine)), "joueurs": joueurs, "dates": dates}
+
+
+def difference(apres, avant):
+    """Ce qu'un joueur a fait entre deux relevés."""
+    def temps(stats):
+        return stats.get("minecraft:custom", {}).get("minecraft:play_time", 0)
+
+    if temps(apres) < temps(avant):  # le serveur est reparti de zéro
+        avant = {}
+    return {genre.removeprefix("minecraft:"): {
+        cle.removeprefix("minecraft:"): n - avant.get(genre, {}).get(cle, 0)
+        for cle, n in liste.items() if n > avant.get(genre, {}).get(cle, 0)} for genre, liste in apres.items()}
+
+
+def resumer(stats):
+    """Les chiffres affichés. Les statistiques brutes restent dans RELEVES, pour pouvoir en montrer d'autres plus tard."""
+    perso, mines, tues = (stats.get(genre, {}) for genre in ("custom", "mined", "killed"))
+    return {
+        "mobs": perso.get("mob_kills", 0), "proie": max(tues.items(), key=lambda x: x[1], default=None), "blocs": sum(mines.values()),
+        "diamants": sum(n for bloc, n in mines.items() if bloc.endswith("diamond_ore")),
+        "metres": sum(n for cle, n in perso.items() if cle.endswith("_one_cm")) // 100,
+        "perdus": perso.get("damage_taken", 0) / 20, "infliges": perso.get("damage_dealt", 0) / 20,  # en cœurs
+        "nuits": perso.get("sleep_in_bed", 0), "echanges": perso.get("traded_with_villager", 0),
+        "poissons": perso.get("fish_caught", 0), "naissances": perso.get("animals_bred", 0),
+    }
+
+
+def detailler(uuid, runs):
+    """Les runs avec leurs chiffres, tirés des relevés."""
+    detail = []
+    for run in runs:
+        releve = charger(f"{RELEVES}/{uuid}/{run['releve']}.json", "joueurs", {}) if run.get("releve") else {}
+        detail.append({**run, "retard": releve.get("retard", 0),
+                       "chiffres": {j: resumer(stats) for j, stats in releve.get("joueurs", {}).items()}})
+    return detail
+
+
 # ---------------------------------------------------------------- messages
+
+# Le premier motif trouvé dans le message de mort l'emporte. Minuscules exprès : « Drowned » est un mob, « drowned » une noyade.
+CAUSES = [
+    (r"out of the world|confines|same world", "🕳️ Vide"),
+    (r"blown up|blew up|with a bang|Intentional", "💥 Explosion"),
+    (r"fireballed|shot by|pummeled", "🏹 Projectile"),
+    (r"stalactite|anvil|falling block|suffocated|squashed|squished", "🪨 Écrasement"),
+    (r"\bfell\b|doomed to fall|hit the ground|kinetic|stalagmite", "🪂 Chute"),
+    (r"drowned", "🌊 Noyade"),
+    (r"lava|danger zone", "🌋 Lave"),
+    (r"flames|fire|burned|roasted", "🔥 Feu"),
+    (r"starved", "🍗 Faim"),
+    (r"dehydration", "🥵 Soif"),
+    (r"withered", "🥀 Effet Wither"),
+    (r"cactus|pricked|berry bush", "🌵 Plante piquante"),
+    (r"stung", "🐝 Abeilles"),
+    (r"froze", "🧊 Froid"),
+    (r"lightning", "⚡ Foudre"),
+    (r"sonically", "📢 Cri du Warden"),
+    (r"magic", "🧪 Magie"),
+    (r"slain|killed|impaled|smashed|speared|because of", "🗡️ Combat"),
+]
+MOBS = {  # noms du jeu en français ; un mob absent d'ici garde son nom anglais
+    "bee": "abeille", "blaze": "blaze", "bogged": "embourbé", "breeze": "breeze", "cave_spider": "araignée venimeuse",
+    "chicken": "poule", "cod": "morue", "cow": "vache", "creaking": "grinceur", "creeper": "creeper", "drowned": "noyé",
+    "elder_guardian": "grand gardien", "ender_dragon": "ender dragon", "enderman": "enderman", "endermite": "endermite",
+    "evoker": "évocateur", "ghast": "ghast", "glow_squid": "poulpe luisant", "guardian": "gardien", "hoglin": "hoglin",
+    "horse": "cheval", "husk": "momifié", "iron_golem": "golem de fer", "magma_cube": "cube de magma", "parched": "desséché",
+    "phantom": "phantom", "pig": "cochon", "piglin": "piglin", "piglin_brute": "piglin barbare", "pillager": "pillard",
+    "polar_bear": "ours blanc", "pufferfish": "poisson-globe", "rabbit": "lapin", "ravager": "ravageur", "salmon": "saumon",
+    "sheep": "mouton", "shulker": "shulker", "silverfish": "poisson d'argent", "skeleton": "squelette", "slime": "slime",
+    "spider": "araignée", "squid": "poulpe", "stray": "vagabond", "vex": "vex", "villager": "villageois", "vindicator": "vindicateur",
+    "wandering_trader": "marchand ambulant", "warden": "warden", "witch": "sorcière", "wither": "wither",
+    "wither_skeleton": "wither squelette", "wolf": "loup", "zoglin": "zoglin", "zombie": "zombie",
+    "zombie_villager": "zombie-villageois", "zombified_piglin": "piglin zombifié",
+}
+ETAPES = {  # les progrès qui racontent un run ; les autres sont seulement comptés
+    "Monster Hunter": "🗡️ Premier monstre tué", "Sweet Dreams": "🛏️ Première nuit au lit", "What a Deal!": "🤝 Premier échange",
+    "Acquire Hardware": "🔩 Premier fer", "Suit Up": "🛡️ Armure en fer", "Hot Stuff": "🪣 Seau de lave",
+    "Ice Bucket Challenge": "🟪 Obsidienne", "Diamonds!": "💎 Premier diamant", "Cover Me with Diamonds": "💠 Armure en diamant",
+    "Enchanter": "✨ Premier enchantement", "We Need to Go Deeper": "🔥 Entrée dans le Nether",
+    "A Terrible Fortress": "🏰 Forteresse du Nether", "Those Were the Days": "🐷 Bastion", "Into Fire": "🥢 Bâton de blaze",
+    "Local Brewery": "🧪 Première potion", "Hidden in the Depths": "🟤 Débris antiques", "Cover Me in Debris": "⬛ Armure en netherite",
+    "Spooky Scary Skeleton": "💀 Crâne de wither squelette", "Withering Heights": "☠️ Wither invoqué",
+    "Bring Home the Beacon": "🔦 Balise", "Zombie Doctor": "💉 Zombie-villageois soigné", "Postmortal": "🗿 Totem utilisé",
+    "Hero of the Village": "🦸 Raid gagné", "Eye Spy": "👁️ Portail de l'End trouvé", "The End?": "🌌 Entrée dans l'End",
+    "Free the End": "🐉 Dragon vaincu", "The City at the End of the Game": "🏙️ Cité de l'End", "Sky's the Limit": "🪽 Élytres",
+}
 
 
 def duree(secondes):
@@ -203,38 +350,132 @@ def carte(titre, description, couleur, champs):
     return {"title": titre[:256], "description": description, "color": couleur, "fields": champs[:25]}
 
 
-def carte_run(run):
-    description = f"⏱️ Temps survécu : **{run['duree'] or 'inconnu'}**"
+def en_secondes(texte):
+    """« 1h 24m 10s », écrit par HardcoreReset."""
+    return sum(int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+) ?([dhms])", texte or ""))
+
+
+def nombre(n):
+    return f"{n:,.0f}".replace(",", " ")
+
+
+def pluriel(n, mot):
+    return f"{nombre(n)} {mot}{'s' if n > 1 else ''}"
+
+
+def distance(metres):
+    return f"{metres / 1000:.1f} km".replace(".", ",") if metres >= 1000 else f"{metres} m"
+
+
+def nom_mob(nom):
+    return MOBS.get(nom.lower().replace(" ", "_"), nom.replace("_", " "))
+
+
+def cause_mort(run):
+    """La cause en français, et le mob en cause s'il y en a un."""
     if run["tueur"]:
-        titre, couleur = f"⚔️ Run #{run['num']} · {run['victime']} assassiné·e par {run['tueur']}", VIOLET
-        description = f"> {run['mort']}\n{description}"
+        return "⚔️ Trahison", None
+    texte = re.sub(r" (using|with|wielding) \[.*", "", (run["mort"] or "").removeprefix(run["victime"] or ""))
+    cause = next((nom for motif, nom in CAUSES if re.search(motif, texte)), "☠️ Mort inconnue")
+    # Une majuscule : ni « by magic », ni « by a falling anvil ».
+    par = re.search(r"\b(?:by|from|due to|because of|fighting|escape|hurt) ((?:[A-Z][\w'-]* ?)+)", texte)
+    return cause, par and nom_mob(par[1].strip())
+
+
+def lignes_chiffres(c):
+    """Les chiffres d'un joueur pendant un run, sans ceux qui sont à zéro. Lignes courtes : Discord met trois joueurs côte à côte."""
+    mob, n = c["proie"] or (None, 0)
+    lignes = [
+        c["mobs"] and f"🗡️ {pluriel(c['mobs'], 'mob')}" + (f" ({nom_mob(mob)} ×{nombre(n)})" if mob else ""),
+        c["blocs"] and f"⛏️ {pluriel(c['blocs'], 'bloc')}" + (f" · {nombre(c['diamants'])} 💎" if c["diamants"] else ""),
+        c["metres"] and f"🥾 {distance(c['metres'])}"]
+    lignes += [f"{signe} {pluriel(c[cle], mot)}{suite}" for cle, signe, mot, suite in (
+        ("perdus", "💔", "cœur", " en moins"), ("infliges", "👊", "cœur", " infligés"), ("nuits", "🛌", "nuit", ""),
+        ("echanges", "🤝", "échange", ""), ("poissons", "🎣", "poisson", ""), ("naissances", "🐣", "naissance", "")) if c[cle] >= 0.5]
+    return [ligne for ligne in lignes if ligne]
+
+
+def champ_etapes(progres):
+    """Le premier à atteindre chaque étape, dans l'ordre."""
+    premiers = {}
+    for joueur, obtenus in progres.items():
+        for titre, t in obtenus.items():
+            if titre in ETAPES and (titre not in premiers or t < premiers[titre][0]):
+                premiers[titre] = t, joueur
+    lignes = [f"`{duree(t)}` {ETAPES[titre]} · {joueur}" for titre, (t, joueur) in sorted(premiers.items(), key=lambda x: x[1])]
+    return [{**champ("🎯 Étapes", lignes, 1000), "inline": False}] if lignes else []
+
+
+def carte_run(run):
+    # get() : les runs d'avant la 1.5 n'ont que ce que leurs logs ont permis de retrouver.
+    victime, tueur, progres, (cause, mob) = run["victime"], run["tueur"], run.get("progres") or {}, cause_mort(run)
+    if tueur:
+        titre = f"⚔️ Run #{run['num']} · {victime} assassiné·e par {tueur}"
     else:
-        titre, couleur = f"💀 Run #{run['num']} · {run['mort'] or 'Mort inconnue'}", ROUGE
-    champs = []
+        titre = " · ".join(filter(None, [f"💀 Run #{run['num']}", victime, cause + (f" ({mob})" if mob else "")]))
+    lignes = [f"> {run['mort'][:300]}"] if run["mort"] else []
+    lignes.append(f"⏱️ Temps survécu : **{run['duree'] or 'inconnu'}**")
+    if run.get("fin"):  # Discord montre l'heure de celui qui lit
+        lignes.append("📅 " + " → ".join(f"<t:{t}:f>" for t in (run.get("debut"), run["fin"]) if t))
+    if run.get("lieu"):
+        monde, x, y, z, niveau = run["lieu"]
+        monde = "Nether" if "nether" in monde else "End" if "end" in monde else "Surface"
+        lignes.append(f"📍 {monde} ({x}, {y}, {z}), niveau {niveau}")
+    if run.get("graine"):
+        lignes.append(f"🌱 Graine : `{run['graine']}`")
+    if run.get("retard", 0) > 60:  # sans le mod notifygame-stats, Minecraft n'écrit ses statistiques que toutes les 5 minutes
+        lignes.append(f"-# Chiffres arrêtés {duree(run['retard'])} avant la fin.")
+    champs = champ_etapes(progres)
     for joueur, t in par_valeur(run["joueurs"]):
-        signe = "☠️" if joueur == run["victime"] else "⚔️" if joueur == run["tueur"] else "👤"
-        recus = [f"♿ {h}" for h in run.get("handicaps", {}).get(joueur, [])]
-        champs.append(champ(f"{signe} {joueur}", [f"⏳ {duree(t)}", *recus], min(1024, 5000 // len(run["joueurs"]))))
-    return carte(titre, description, couleur, champs)
+        signe = "☠️" if joueur == victime else "⚔️" if joueur == tueur else "👤"
+        details = [f"⏳ {duree(t)}"]
+        if recus := run.get("handicaps", {}).get(joueur):
+            details.append(f"♿ {', '.join(recus)}")
+        if c := run.get("chiffres", {}).get(joueur):
+            details += lignes_chiffres(c)
+        if joueur in progres:
+            details.append(f"🏅 {len(progres[joueur])} progrès")
+        champs.append(champ(f"{signe} {joueur}", details, min(1024, 3400 // min(24, len(run["joueurs"])))))
+    return carte(titre, "\n".join(lignes), VIOLET if tueur else ROUGE, champs)
 
 
-def classement(paires):
-    return [f"{'🥇🥈🥉'[i] if i < 3 else f'**{i + 1}.**'} **{joueur}** · {valeur}" for i, (joueur, valeur) in enumerate(paires)]
+def classement(scores, montrer, maximum=10):
+    return [f"{'🥇🥈🥉'[i] if i < 3 else f'**{i + 1}.**'} **{nom}** · {montrer(n)}"
+            for i, (nom, n) in enumerate(par_valeur(scores)[:maximum])]
 
 
 def carte_podium(e):
-    totaux = Counter(e["temps"])
-    for run in e["runs"]:
+    runs, totaux, progres = e["runs"], Counter(e["temps"]), Counter()
+    sommes = {cle: Counter() for cle in ("mobs", "blocs", "diamants", "metres")}
+    for run in runs:
         totaux.update(run["joueurs"])
-    morts = Counter(r["victime"] for r in e["runs"] if r["victime"])
-    trahisons = sum(1 for r in e["runs"] if r["tueur"])
+        progres.update({joueur: len(obtenus) for joueur, obtenus in (run.get("progres") or {}).items()})
+        for joueur, c in run.get("chiffres", {}).items():
+            for cle, somme in sommes.items():
+                somme[joueur] += c[cle]
+    durees = {f"Run #{r['num']}": t for r in runs if (t := en_secondes(r["duree"]))}
+    trahisons = sum(1 for r in runs if r["tueur"])
 
-    texte = f"🪦 Runs terminés : **{len(e['runs'])}**\n⏳ Temps de jeu total : **{duree(sum(totaux.values()))}**"
+    texte = f"🪦 Runs terminés : **{len(runs)}**\n⏳ Temps de jeu total : **{duree(sum(totaux.values()))}**"
+    if durees:
+        texte += f"\n📏 Survie moyenne : **{duree(sum(durees.values()) / len(durees))}**"
     if trahisons:
         texte += f"\n⚔️ Trahisons : **{trahisons}**"
-    return carte("🏆 PODIUM", texte, OR, [
-        champ("⏳ Temps de jeu", classement((j, duree(t)) for j, t in par_valeur(totaux))),
-        champ("☠️ Morts", classement((j, f"{n} mort{'s' if n > 1 else ''}") for j, n in par_valeur(morts)))])
+
+    def morts(n):
+        return pluriel(n, "mort")
+
+    champs = [
+        champ("⏱️ Plus longues runs", classement(durees, duree, 5)),
+        champ("⏳ Temps de jeu", classement(totaux, duree)),
+        champ("☠️ Morts", classement(Counter(r["victime"] for r in runs if r["victime"]), morts)),
+        champ("🪦 Causes de mort", classement(Counter(cause_mort(r)[0] for r in runs), morts, 5))]
+    for nom, scores, montrer in (("🗡️ Mobs tués", sommes["mobs"], nombre), ("⛏️ Blocs minés", sommes["blocs"], nombre),
+                                 ("💎 Diamants minés", sommes["diamants"], nombre), ("🥾 Distance", sommes["metres"], distance),
+                                 ("🏅 Progrès", progres, nombre)):
+        if lignes := classement(+scores, montrer, 5):  # + retire les zéros
+            champs.append(champ(nom, lignes))
+    return carte("🏆 PODIUM", texte, OR, champs)
 
 
 def pages_scores(e):
@@ -242,7 +483,7 @@ def pages_scores(e):
     pages, place = [], 0
     for c in [*map(carte_run, e["runs"]), carte_podium(e)]:
         taille = len(c["title"] + c["description"]) + sum(len(x["name"] + x["value"]) for x in c["fields"])
-        if not pages or len(pages[-1]["embeds"]) == 10 or taille > place:  # Discord : 10 cartes et 6000 caractères
+        if not pages or len(pages[-1]["embeds"]) == CARTES or taille > place:  # Discord : 6000 caractères par message
             pages.append({"content": "", "embeds": []})
             place = 5900
         pages[-1]["embeds"].append(c)
@@ -254,7 +495,8 @@ def pages_scores(e):
 
 def en_texte(c):
     """Une carte en texte simple, pour l'aperçu de la page."""
-    return "\n".join([c["title"], c["description"], *(f"\n{x['name']}\n{x['value']}" for x in c["fields"])])
+    texte = "\n".join([c["title"], c["description"], *(f"\n{x['name']}\n{x['value']}" for x in c["fields"])])
+    return re.sub(r"<t:(\d+):f>", lambda m: time.strftime("%d/%m/%Y %H:%M", time.localtime(int(m[1]))), texte)
 
 
 # ---------------------------------------------------------------- Discord
@@ -308,9 +550,9 @@ def envoyer(etat, cfg):
     return 0
 
 
-def synchroniser(url, e):
+def synchroniser(url, e, pages):
     """Met le salon des scores à jour en ne touchant qu'aux messages qui changent. Reprend où il en était après une erreur."""
-    pages, messages = pages_scores(e), e["messages"]
+    messages = e["messages"]
 
     def garder(nombre):
         while len(messages) > nombre:
@@ -406,16 +648,24 @@ def lire_statuts():
         return json.load(f)
 
 
-def champ_statut(nom, statut, depuis):
-    signe, texte, verbe = {
-        "running": ("🟢", "En ligne", "démarré"), "offline": ("🔴", "Hors ligne", "arrêté"),
-        "starting": ("🟡", "Démarre…", None), "stopping": ("🟡", "S'arrête…", None),
-    }.get(statut, ("⚪", "État inconnu", None))
+def cartes_statut(nom, statut, depuis, joueurs, places):
+    """La carte d'un serveur, puis une petite carte par joueur : Discord n'accepte une image à côté d'un nom qu'en tête de carte."""
+    signe, texte, verbe, couleur = {
+        "running": ("🟢", "En ligne", "démarré", VERT), "offline": ("🔴", "Hors ligne", "arrêté", ROUGE),
+        "starting": ("🟡", "Démarre…", None, ORANGE), "stopping": ("🟡", "S'arrête…", None, ORANGE),
+    }.get(statut, ("⚪", "État inconnu", None, GRIS))
     # Discord affiche « il y a 3 heures » et le tient à jour tout seul.
-    return champ(f"{signe} {nom}", [f"**{texte}**"] + ([f"{verbe} <t:{depuis}:R>"] if verbe and depuis else []))
+    lignes = [f"**{texte}**" + (f", {verbe} <t:{depuis}:R>" if verbe and depuis else "")]
+    if joueurs is not None:
+        lignes.append(f"👥 {pluriel(len(joueurs), 'joueur') if joueurs else 'Personne'} en jeu")
+    joueurs = joueurs or []
+    if sans_tete := ", ".join(f"`{j}`" for j in joueurs[places:]):
+        lignes[-1] += (", dont " if places else " : ") + (sans_tete if len(sans_tete) <= 350 else sans_tete[:350].rsplit(",", 1)[0] + "…")
+    return [carte(f"{signe} {nom}", "\n".join(lignes), couleur, [])] + [
+        {"color": couleur, "author": {"name": j, "icon_url": TETES.format(urllib.parse.quote(j))}} for j in joueurs[:places]]
 
 
-def actualiser_statuts(etat, cfg):
+def actualiser_statuts(etat, cfg, presents):
     """Un message par salon, modifié sur place, avec tous les serveurs qui partagent son webhook."""
     vus, messages, salons = etat.setdefault("statuts", {}), etat.setdefault("messages", {}), {}
     for uuid, serveur in cfg["serveurs"].items():
@@ -436,16 +686,18 @@ def actualiser_statuts(etat, cfg):
         if uuid not in vus or vus[uuid][0] != statut:
             vus[uuid] = [statut, maintenant if uuid in vus else None]
     for url, serveurs in salons.items():
-        champs = [champ_statut(nom, lus.get(uuid), vus.get(uuid, [None, None])[1]) for nom, uuid in sorted(serveurs)]
-        en_ligne = [lus.get(uuid) == "running" for _, uuid in serveurs]
-        couleur = GRIS if not lus else VERT if all(en_ligne) else ORANGE if any(en_ligne) else ROUGE
+        cartes, a_venir = [], len(serveurs)
+        for nom, uuid in sorted(serveurs):
+            a_venir -= 1
+            statut = lus.get(uuid)
+            cartes += cartes_statut(nom, statut, vus.get(uuid, [None, None])[1], presents(uuid, statut),
+                                    max(0, CARTES - len(cartes) - 1 - a_venir))
         m = messages.setdefault(url, {"id": None, "champs": None, "prochain": 0})
         # Réécrit toutes les 10 min même sans changement : si toute la machine tombe, la date le montre.
-        if maintenant < m["prochain"] and m.get("champs", ()) in (None, champs):  # () : message écrit par la 1.2
+        if maintenant < m["prochain"] and m.get("champs", ()) in (None, cartes):  # () : message écrit par la 1.2
             continue
-        complet = {"content": "", "embeds": [carte(
-            "📡 ÉTAT DES SERVEURS", f"Vérifié <t:{maintenant}:R>\n-# Au-delà de 20 minutes, la machine ne répond plus.",
-            couleur, champs)]}
+        complet = {"content": f"## 📡 État des serveurs\nVérifié <t:{maintenant}:R>\n"
+                              "-# Au-delà de 20 minutes, la machine ne répond plus.", "embeds": cartes[:CARTES]}
         try:
             if m["id"]:
                 try:
@@ -456,7 +708,7 @@ def actualiser_statuts(etat, cfg):
                     m["id"] = None  # supprimé à la main : on en remet un
             if not m["id"]:
                 m["id"] = discord(url + "?wait=true", "POST", complet)["id"]
-            m.update(champs=champs, prochain=maintenant + 600)
+            m.update(champs=cartes, prochain=maintenant + 600)
         except OSError as err:
             delai = max(60, attente(err) or 600)
             m.update(champs=None, prochain=maintenant + delai)
@@ -492,8 +744,8 @@ def sauver(chemin, contenu):
     ecrire(chemin, json.dumps(contenu, indent=1, ensure_ascii=False).encode(), 0o600)
 
 
-def importer(archive, dossier_logs):
-    """Reconstruit l'historique : logs de la sauvegarde Crafty s'il y en a une, puis ceux du serveur."""
+def importer(archive, dossier_logs, derniers=0):
+    """Reconstruit l'historique : logs de la sauvegarde Crafty s'il y en a une, puis ceux du serveur (0 = tous)."""
     e = scores_neufs()
 
     def cle(chemin):
@@ -501,6 +753,7 @@ def importer(archive, dossier_logs):
         return m[1], int(m[2])
 
     def lire_gz(nom_fichier, octets):
+        e["minuit"] = int(time.mktime(time.strptime(cle(nom_fichier)[0], "%Y-%m-%d")))
         try:
             lire_octets(e, gzip.decompress(octets))
         except (OSError, EOFError, zlib.error) as err:
@@ -515,10 +768,11 @@ def importer(archive, dossier_logs):
                 for n in sorted(filter(RE_JOURNAL.search, noms), key=cle):
                     lire_gz(n, z.read(n))
                 if "logs/latest.log" in noms:
+                    e["minuit"] = minuit(time.mktime((*z.getinfo("logs/latest.log").date_time, 0, 0, -1)))
                     lire_octets(e, z.read("logs/latest.log"))
         except (OSError, zipfile.BadZipFile) as err:
             raise ValueError(f"Impossible de lire ce zip sur la VM : {err}")
-    for chemin in sorted(filter(RE_JOURNAL.search, glob.glob(dossier_logs + "/*.log.gz")), key=cle):
+    for chemin in sorted(filter(RE_JOURNAL.search, glob.glob(dossier_logs + "/*.log.gz")), key=cle)[-derniers:]:
         with open(chemin, "rb") as f:
             lire_gz(chemin, f.read())
     f, _ = suivre(e, dossier_logs + "/latest.log", None)
@@ -561,6 +815,10 @@ def derniere_release():
     return m[1], empreintes[0].removeprefix("sha256:")
 
 
+def deviner_jeu(uuid):
+    return next((jeu for jeu, (_, fichiers) in JEUX.items() if any(glob.glob(f"{VOLUMES}/{uuid}/{f}") for f in fichiers)), None)
+
+
 def plus_recente(version):
     return [int(n) for n in version.split(".")] > [int(n) for n in VERSION.split(".")]
 
@@ -576,10 +834,17 @@ class Service:
         for e in self.etat["scores"].values():
             if "messages" not in e:  # avant la 1.4 : l'ancien bilan devient le premier message
                 e["messages"], e["annonce"] = [[e["bilan_id"], None]] if e["bilan_id"] else [], False
+            e.setdefault("lecture", 0)  # avant la 1.5 : ses logs seront relus
+            for cle, valeur in scores_neufs().items():
+                e.setdefault(cle, valeur)
         self.etat["envois"] = [x for x in self.etat["envois"] if x["type"] == "alerte"]
         # Tous au démarrage : si une mise à jour change le style, les anciens messages suivent.
         self.a_publier = {uuid for uuid, s in self.cfg["serveurs"].items() if s["scores"]}
+        for uuid in self.a_publier:
+            if not os.path.exists(f"{RELEVES}/{uuid}/depart.json"):
+                self.relever(uuid)
         self.ouverts = {}  # uuid → latest.log ouvert
+        self.presences = {}  # uuid → (lecture en cours, latest.log ouvert), pour les joueurs connectés
         self.verrou = threading.Lock()
         self.prochain_envoi = self.prochains_scores = self.prochaine_alerte = self.prochaine_version = 0
         self.publiee = None
@@ -593,12 +858,18 @@ class Service:
             if not serveur["scores"]:
                 continue
             e = etat["scores"][uuid]
-            position = (e["inode"], e["position"])
-            self.ouverts[uuid], runs = suivre(e, f"{VOLUMES}/{uuid}/logs/latest.log", self.ouverts.get(uuid))
+            position, direct = (e["inode"], e["position"]), self.ouverts.get(uuid)
+            self.ouverts[uuid], runs = suivre(e, f"{VOLUMES}/{uuid}/logs/latest.log", direct)
             change = change or position != (e["inode"], e["position"])
+            if e["lecture"] != LECTURE:
+                relu = importer(None, f"{VOLUMES}/{uuid}/logs")
+                completer(e["runs"], relu["runs"])
+                e.update({cle: relu[cle] for cle in ("progres", "lieux", "actif", "debut", "lecture")})
+                change = True
             for run in runs:
                 print(f"{serveur['nom']} : run #{run['num']} terminé, {run['mort']}")
             if runs:
+                self.relever(uuid, runs[0], bool(direct) and len(runs) == 1)
                 self.a_publier.add(uuid)
                 e["annonce"] = serveur["everyone"]
         if time.time() >= self.prochaine_alerte:
@@ -609,7 +880,7 @@ class Service:
             except (subprocess.SubprocessError, OSError, ValueError, KeyError) as err:
                 print(f"Alertes indisponibles : {err!r}")
             try:
-                actualiser_statuts(etat, cfg)
+                actualiser_statuts(etat, cfg, self.presents)
             except (OSError, ValueError) as err:  # lu pendant que Wings l'écrivait : le prochain tour est dans 15 s
                 print(f"Statuts illisibles : {err!r}")
             change = True
@@ -620,12 +891,49 @@ class Service:
         if self.a_publier and time.time() >= self.prochains_scores:
             self.publier_scores()
 
+    def presents(self, uuid, statut):
+        """Les joueurs connectés d'après les logs, ou None si on ne sait pas. À part des scores, que tous les serveurs n'ont pas."""
+        if statut != "running" or (self.cfg["serveurs"][uuid].get("jeu") or deviner_jeu(uuid)) != "minecraft":
+            _, f = self.presences.pop(uuid, (None, None))  # relu au retour : après un crash, personne n'a « left the game »
+            if f:
+                f.close()
+            return None
+        dossier = f"{VOLUMES}/{uuid}/logs"
+        try:
+            # shortcut: 7 fichiers relus au départ ; un joueur connecté depuis plus longtemps n'est pas vu avant sa reconnexion.
+            e, f = self.presences.get(uuid) or (importer(None, dossier, 7), None)
+            self.presences[uuid] = e, suivre(e, dossier + "/latest.log", f)[0]
+        except OSError as err:
+            return print(f"Joueurs connectés illisibles : {err}")
+        return sorted(e["sessions"], key=str.lower) if e["seconde"] is not None else None
+
+    def relever(self, uuid, run=None, direct=False):
+        """Range les statistiques du run fini, puis note le point de départ du suivant.
+
+        Pas `direct` : le run a fini pendant que ce service était arrêté, les statistiques débordent déjà sur le suivant."""
+        depart = f"{RELEVES}/{uuid}/depart.json"
+        try:
+            fin, debut = relever(uuid), charger(depart, "joueurs", None)
+        except (OSError, ValueError, KeyError) as err:
+            return print(f"Statistiques illisibles : {err!r}")
+        if not fin:
+            return None
+        if run and debut and debut["num"] == run["num"]:
+            run["graine"] = debut["graine"]
+            if direct and debut["entier"]:  # sinon il manquerait le début du run
+                attentes = [time.time() - fin["dates"][j] for j in self.etat["scores"][uuid]["sessions"] if j in fin["dates"]]
+                run["releve"] = f"{run['num']}-{run['fin']}"
+                sauver(f"{RELEVES}/{uuid}/{run['releve']}.json", {"retard": max(attentes, default=0), "joueurs": {
+                    j: difference(stats, debut["joueurs"].get(j, {})) for j, stats in fin["joueurs"].items() if j in run["joueurs"]}})
+        sauver(depart, {**fin, "entier": direct})
+
     def publier_scores(self):
         for uuid in sorted(self.a_publier):
             url = self.cfg["serveurs"][uuid]["scores"]
             try:
                 if url:  # sinon désactivé entre-temps
-                    synchroniser(url, self.etat["scores"][uuid])
+                    e = self.etat["scores"][uuid]
+                    synchroniser(url, e, pages_scores({**e, "runs": detailler(uuid, e["runs"])}))
                 self.a_publier.discard(uuid)
             except OSError as err:
                 if delai := attente(err):
@@ -640,7 +948,7 @@ class Service:
         for uuid in sorted(filter(RE_UUID.fullmatch, os.listdir(VOLUMES))):
             s = self.cfg["serveurs"].get(uuid, NON_REGLE)
             serveurs.append({
-                "uuid": uuid, "nom": s["nom"], "everyone": s["everyone"],
+                "uuid": uuid, "nom": s["nom"], "jeu": s.get("jeu") or deviner_jeu(uuid), "everyone": s["everyone"],
                 "mod": bool(glob.glob(f"{VOLUMES}/{uuid}/mods/hardcorereset*.jar")),
                 "historique": len(self.etat["scores"][uuid]["runs"]) if uuid in self.etat["scores"] else None,
                 # l'adresse complète permet d'écrire dans le salon : elle ne sort jamais d'ici
@@ -649,20 +957,30 @@ class Service:
 
     def regler(self, uuid, demande):
         avant = self.cfg["serveurs"].get(uuid, NON_REGLE)
-        serveur = {"nom": str(demande.get("nom") or "").strip()[:80] or uuid[:8], "everyone": bool(demande.get("everyone"))}
+        jeu = str(demande.get("jeu") or avant.get("jeu") or deviner_jeu(uuid))
+        if jeu not in JEUX:
+            raise ValueError("Il faut choisir le jeu de ce serveur.")
+        serveur = {"nom": str(demande.get("nom") or "").strip()[:80] or uuid[:8], "jeu": jeu, "everyone": bool(demande.get("everyone"))}
         for quoi in ("alertes", "scores", "statuts"):
-            serveur[quoi] = verifier_webhook(quoi, demande.get(quoi), avant.get(quoi))
+            voulu = None if quoi == "scores" and jeu != "minecraft" else demande.get(quoi)
+            serveur[quoi] = verifier_webhook(quoi, voulu, avant.get(quoi))
+        if serveur["statuts"] and sum(s.get("statuts") == serveur["statuts"] for u, s in self.cfg["serveurs"].items() if u != uuid) >= CARTES:
+            raise ValueError(f"Un message Discord montre {CARTES} serveurs au plus : prends un autre salon pour celui-ci.")
         nouveau = None
         if serveur["scores"] and (demande.get("archive") or uuid not in self.etat["scores"]):
             nouveau = importer(demande.get("archive"), f"{VOLUMES}/{uuid}/logs")
         with self.verrou:
             if nouveau:
-                nouveau["messages"] = self.etat["scores"].get(uuid, {}).get("messages", [])
+                ancien = self.etat["scores"].get(uuid, {})
+                nouveau["messages"] = ancien.get("messages", [])
+                completer(nouveau["runs"], ancien.get("runs", []))  # graine et statistiques ne sont pas dans les logs
                 self.etat["scores"][uuid] = nouveau
                 if f := self.ouverts.pop(uuid, None):
                     f.close()
             if serveur["scores"] != avant["scores"] and uuid in self.etat["scores"]:
                 self.etat["scores"][uuid]["messages"] = []  # les anciens sont dans un autre salon
+            if serveur["scores"] and not avant["scores"]:
+                self.relever(uuid)
             if serveur["scores"] and (nouveau or serveur["scores"] != avant["scores"]):
                 self.a_publier.add(uuid)
             if serveur["alertes"] and serveur["alertes"] != avant["alertes"]:
@@ -700,11 +1018,14 @@ class Service:
             sauver(CONFIG, self.cfg)
         self.sessions = {jeton: self.sessions[jeton]}  # déconnecte les autres navigateurs
 
+    def chercher_version(self):
+        self.prochaine_version = time.time() + 600  # GitHub limite le nombre de demandes par heure
+        self.publiee = derniere_release()[0]
+
     def versions(self):
-        if time.time() >= self.prochaine_version:  # GitHub limite le nombre de demandes par heure
-            self.prochaine_version = time.time() + 600
+        if time.time() >= self.prochaine_version:
             try:
-                self.publiee = derniere_release()[0]
+                self.chercher_version()
             except Exception as err:  # réseau coupé ou réponse inattendue : la page marche sans
                 print(f"Dernière version inconnue : {err!r}")
         resultat = charger(RESULTAT, "etat", None)
@@ -776,6 +1097,12 @@ class Page(http.server.BaseHTTPRequestHandler):
             return self.repondre(200, {}, jeton="")
         if self.path == "/api/mot-de-passe":
             self.service.changer_mot_de_passe(demande, ip, jeton)
+            return self.repondre(200, {})
+        if self.path == "/api/verifier":
+            try:
+                self.service.chercher_version()
+            except Exception as err:
+                raise ValueError(f"Vérification impossible, réessaie dans quelques minutes : {err}")
             return self.repondre(200, {})
         if self.path == "/api/maj":  # mc-discord-maj.path voit ce fichier vide ; rien d'autre n'est transmis
             open(DEMANDE, "w").close()
@@ -1073,7 +1400,7 @@ TETE = """<!doctype html>
 <html lang="fr">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
-<title>Discord · serveurs Minecraft</title>
+<title>Discord · serveurs de jeu</title>
 <style>
 :root { color-scheme: dark; --fond:#0b0b0d; --carte:#18181b; --trait:#2e2e33; --texte:#f4f4f5; --doux:#a1a1aa; --bleu:#3b82f6; --vert:#4ade80; --rouge:#f87171; }
 * { box-sizing: border-box; }
@@ -1085,7 +1412,11 @@ form { background:var(--carte); border:1px solid var(--trait); border-radius:12p
 .tete { display:flex; gap:12px; align-items:end; flex-wrap:wrap; }
 .tete label { flex:1 1 260px; }
 label { display:grid; gap:4px; font-size:.875rem; color:var(--doux); }
-input[type=text], input[type=url], input[type=password] { width:100%; font:inherit; color:var(--texte); background:var(--fond); border:1px solid var(--trait); border-radius:8px; padding:9px 12px; }
+.onglets { display:flex; gap:8px; flex-wrap:wrap; margin-top:24px; }
+.onglets button[aria-pressed=true] { background:var(--texte); border-color:var(--texte); color:var(--fond); }
+.tete label.jeu { flex:0 1 170px; }
+select, input[type=text], input[type=url], input[type=password] { width:100%; font:inherit; color:var(--texte); background:var(--fond); border:1px solid var(--trait); border-radius:8px; padding:9px 12px; }
+select { height:41px; }
 :focus-visible { outline:2px solid var(--bleu); outline-offset:2px; }
 .option { border-top:1px solid var(--trait); padding-top:16px; display:grid; gap:10px; }
 .case { display:flex; gap:10px; align-items:start; font-size:1rem; color:var(--texte); cursor:pointer; }
@@ -1136,10 +1467,12 @@ f.onsubmit = ev => { ev.preventDefault(); agir(f, 'Connexion…', async () => {
 </script>
 """
 
-HTML = TETE + """<main>
+HTML = (TETE + """<main>
 <div class="pied haut"><h1>Notifications Discord</h1><button id="deconnexion">Se déconnecter</button></div>
 <div class="doux">Chaque serveur a ses propres options et ses propres salons.</div>
-<div id="serveurs"><p class="doux">Chargement…</p></div>
+<nav class="onglets" aria-label="Jeux"></nav>
+<p id="vide" class="doux">Chargement…</p>
+<div id="serveurs"></div>
 <form id="version">
   <div class="pied"><span class="infos"></span><button class="principal" hidden></button></div>
   <span role="status"></span>
@@ -1154,17 +1487,17 @@ HTML = TETE + """<main>
 </main>
 <template>
 <form>
-  <div class="tete"><label>Nom affiché sur Discord<input type="text" name="nom" maxlength="80" required></label><span class="doux id"></span></div>
+  <div class="tete"><label>Nom affiché sur Discord<input type="text" name="nom" maxlength="80" required></label><label class="jeu">Jeu<select name="jeu" required><option value="">À choisir</option></select></label><span class="doux id"></span></div>
   <div class="option">
     <label class="case"><input type="checkbox" name="alertes"><span>Alertes du serveur<small>Démarrage, arrêt, crash, sauvegarde terminée ou ratée</small></span></label>
     <div class="detail d-alertes"><label>Webhook du salon<input type="url" name="url-alertes" autocomplete="off"></label></div>
   </div>
   <div class="option">
-    <label class="case"><input type="checkbox" name="statuts"><span>En ligne ou hors ligne<small>Un seul message, toujours à jour. Mieux dans un salon à part, où personne n'écrit. Avec le même webhook, plusieurs serveurs partagent le message.</small></span></label>
+    <label class="case"><input type="checkbox" name="statuts"><span>En ligne ou hors ligne<small>Un seul message, toujours à jour, avec les joueurs connectés (Minecraft). Mieux dans un salon à part, où personne n'écrit. Avec le même webhook, plusieurs serveurs partagent le message.</small></span></label>
     <div class="detail d-statuts"><label>Webhook du salon<input type="url" name="url-statuts" autocomplete="off"></label></div>
   </div>
   <div class="option o-scores">
-    <label class="case"><input type="checkbox" name="scores"><span>Scores des runs<small class="infos"></small></span></label>
+    <label class="case"><input type="checkbox" name="scores"><span>Scores des runs<small>Un seul message avec toutes les runs (étapes, handicaps, statistiques) et le podium. <span class="infos"></span></small></span></label>
     <div class="detail d-scores">
       <label>Webhook du salon<input type="url" name="url-scores" autocomplete="off"></label>
       <label class="case"><input type="checkbox" name="everyone"><span>Mentionner @everyone à chaque run</span></label>
@@ -1177,7 +1510,25 @@ HTML = TETE + """<main>
 </form>
 </template>
 <script>
-const zone = document.getElementById('serveurs'), modele = document.querySelector('template');
+const JEUX = __JEUX__, zone = document.getElementById('serveurs'), modele = document.querySelector('template');
+const onglets = document.querySelector('.onglets'), vide = document.getElementById('vide');
+for (const [jeu, nom] of Object.entries(JEUX)) modele.content.querySelector('select').add(new Option(nom, jeu));
+
+function montrer(jeu) {
+  history.replaceState(null, '', '#' + jeu);
+  const cartes = [...zone.children], noms = cartes.some(f => !f.dataset.jeu) ? {...JEUX, '': 'À classer'} : JEUX;
+  onglets.replaceChildren(...Object.entries(noms).map(([cle, nom]) => {
+    const b = document.createElement('button'), n = cartes.filter(f => f.dataset.jeu === cle).length;
+    b.textContent = n ? nom + ' (' + n + ')' : nom;
+    b.setAttribute('aria-pressed', cle === jeu);
+    b.onclick = () => { montrer(cle); onglets.querySelector('[aria-pressed=true]').focus(); };
+    return b;
+  }));
+  for (const f of cartes) f.hidden = f.dataset.jeu !== jeu;
+  vide.hidden = cartes.some(f => !f.hidden);
+  vide.textContent = 'Aucun serveur ' + noms[jeu] + ' pour le moment. Les infos propres à ce jeu seront ajoutées plus tard.';
+}
+
 function carte(s) {
   const f = modele.content.cloneNode(true).querySelector('form'), c = f.elements, pre = f.querySelector('pre');
   f.dataset.uuid = s.uuid;
@@ -1185,13 +1536,15 @@ function carte(s) {
   c.nom.placeholder = 'Prominence II';
   f.querySelector('.id').textContent = s.uuid.slice(0, 8);
   c.everyone.checked = s.everyone;
-  f.querySelector('.o-scores').hidden = !s.mod && !s.scores;
-  f.querySelector('.infos').textContent = s.historique === null ? 'Temps de jeu, morts et trahisons (mod HardcoreReset)' : s.historique + ' runs enregistrés';
+  f.dataset.jeu = c.jeu.value = s.jeu || '';
+  c.jeu.onchange = () => f.querySelector('.o-scores').hidden = c.jeu.value !== 'minecraft' || !s.mod && !s.scores;
+  c.jeu.onchange();
+  f.querySelector('.infos').textContent = s.historique === null ? '' : s.historique + ' runs enregistrés.';
   for (const quoi of ['alertes', 'scores', 'statuts']) {
     c[quoi].checked = !!s[quoi];
     c['url-' + quoi].placeholder = s[quoi] ? 'Déjà enregistré (' + s[quoi] + '), vide = garder' : 'https://discord.com/api/webhooks/…';
-    const montrer = () => f.querySelector('.d-' + quoi).hidden = !c[quoi].checked;
-    c[quoi].onchange = montrer; montrer();
+    c[quoi].onchange = () => f.querySelector('.d-' + quoi).hidden = !c[quoi].checked;
+    c[quoi].onchange();
   }
   f.querySelector('.apercu').onclick = () => agir(f, 'Lecture des logs…', async etat => {
     const d = await api('/serveurs/' + s.uuid + '/apercu', {archive: c.archive.value.trim()});
@@ -1200,16 +1553,21 @@ function carte(s) {
     etat.textContent = 'Aperçu seulement : rien n\\'est encore enregistré.';
   });
   f.onsubmit = ev => { ev.preventDefault(); agir(f, 'Enregistrement…', async () => {
-    const liste = await api('/serveurs/' + s.uuid, {nom: c.nom.value, everyone: c.everyone.checked, archive: c.archive.value.trim(),
+    const liste = await api('/serveurs/' + s.uuid, {nom: c.nom.value, jeu: c.jeu.value, everyone: c.everyone.checked, archive: c.archive.value.trim(),
       alertes: c.alertes.checked ? c['url-alertes'].value : null, scores: c.scores.checked ? c['url-scores'].value : null,
       statuts: c.statuts.checked ? c['url-statuts'].value : null});
     const neuve = carte(liste.find(x => x.uuid === s.uuid)), e = neuve.querySelector('[role=status]');
     f.replaceWith(neuve);
+    montrer(neuve.dataset.jeu);  // le jeu a pu changer
     e.className = 'ok'; e.textContent = 'Enregistré.';
   }); };
   return f;
 }
-api('/serveurs').then(l => zone.replaceChildren(...l.map(carte)), e => { zone.textContent = e.message; });
+api('/serveurs').then(l => {
+  zone.replaceChildren(...l.map(carte));
+  const jeu = location.hash.slice(1);
+  montrer(jeu in JEUX ? jeu : 'minecraft');
+}).catch(e => { vide.textContent = e.message; });
 
 document.getElementById('deconnexion').onclick = async () => { await api('/deconnexion', {}); location.reload(); };
 
@@ -1221,21 +1579,37 @@ acces.onsubmit = ev => { ev.preventDefault(); agir(acces, 'Enregistrement…', a
 }); };
 
 const maj = document.getElementById('version'), bouton = maj.querySelector('button');
+let minuteur, nouvelle = false, enCours = false;
 async function version() {
-  const v = await api('/version'), etat = maj.querySelector('[role=status]'), r = v.resultat;
+  let v;
+  try { v = await api('/version'); enCours = v.en_cours; }
+  finally {  // la page ne répond plus pendant le redémarrage : on insiste
+    clearTimeout(minuteur);
+    minuteur = setTimeout(() => version().catch(() => {}), enCours ? 2000 : 60000);
+  }
+  const etat = maj.querySelector('[role=status]'), r = v.resultat;
+  nouvelle = v.nouvelle;
   maj.querySelector('.infos').textContent = 'Version ' + v.installee + ' installée, dernière publiée : ' + (v.publiee || 'inconnue');
-  bouton.textContent = 'Passer à la version ' + v.publiee;
-  bouton.hidden = !v.nouvelle || v.en_cours;
+  bouton.textContent = nouvelle ? 'Passer à la version ' + v.publiee : 'Vérifier les mises à jour';
+  bouton.classList.toggle('principal', nouvelle);
+  bouton.hidden = v.en_cours;
   etat.className = v.en_cours || !r ? 'doux' : r.etat;
   etat.textContent = v.en_cours ? 'Mise à jour en cours, il faudra ensuite se reconnecter…'
     : r ? new Date(r.date * 1000).toLocaleString('fr-FR', {dateStyle:'short', timeStyle:'short'}) + ' : ' + r.texte : '';
-  if (v.en_cours) attendre();
 }
-const attendre = () => setTimeout(() => version().catch(attendre), 2000);  // la page ne répond plus pendant le redémarrage
-maj.onsubmit = ev => { ev.preventDefault(); agir(maj, 'Demande envoyée…', async () => { await api('/maj', {}); await version(); }); };
+maj.onsubmit = ev => { ev.preventDefault(); agir(maj, nouvelle ? 'Demande envoyée…' : 'Vérification…', async etat => {
+  if (nouvelle) {
+    await api('/maj', {});
+    enCours = true;
+    return version().catch(() => {});  // déjà en train de redémarrer
+  }
+  await api('/verifier', {});
+  await version();
+  etat.className = 'ok'; etat.textContent = nouvelle ? 'Nouvelle version disponible.' : 'Tu as déjà la dernière version.';
+}); };
 version().catch(e => { maj.querySelector('.infos').textContent = e.message; });
 </script>
-"""
+""").replace("__JEUX__", json.dumps({jeu: nom for jeu, (nom, _) in JEUX.items()}))
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["service"]:

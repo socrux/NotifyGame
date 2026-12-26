@@ -3,26 +3,37 @@
 Notifications Discord pour des serveurs de jeu gérés par [Pelican](https://pelican.dev) sous Podman, réglées serveur par serveur sur une petite page web.
 
 - **Alertes** : démarrage, arrêt, crash, sauvegarde terminée ou ratée.
-- **En ligne ou hors ligne** : un seul message par salon, modifié sur place. Les serveurs qui ont le même webhook partagent le message.
-- **Scores** (serveurs Minecraft avec le mod HardcoreReset) : un seul message avec toutes les runs et le podium (temps de jeu, morts, trahisons), mis à jour à chaque mort. Il continue dans un deuxième message quand il est plein. Les anciens scores s'importent depuis un zip de sauvegarde Crafty.
+- **En ligne ou hors ligne** : un seul message par salon, modifié sur place, avec les joueurs connectés (Minecraft). Les serveurs qui ont le même webhook partagent le message.
+- **Scores** (serveurs Minecraft avec le mod HardcoreReset) : un seul message avec toutes les runs et le podium, mis à jour à chaque mort. Il continue dans un deuxième message quand il est plein. Les anciens scores s'importent depuis un zip de sauvegarde Crafty.
 
-Chaque serveur a ses propres webhooks, donc son propre Discord.
+Chaque serveur a ses propres webhooks, donc son propre Discord. La page a un onglet par jeu : Minecraft, Core Keeper, Valheim et Satisfactory. Le jeu est deviné d'après les fichiers du serveur et se change dans sa carte. Les alertes et les statuts marchent pour tous les jeux ; pour le moment, seul Minecraft a des infos à lui.
 
 ### En ligne ou hors ligne
 
 L'état vient de Wings, qui l'écrit chaque minute dans `states.json` : un changement apparaît donc en une à deux minutes. Le message est réécrit toutes les 10 minutes même sans changement. Si sa date « Vérifié » a plus de 20 minutes, c'est la machine entière (ou ce service) qui ne répond plus.
 
+Pour Minecraft, le message montre aussi les joueurs connectés, lus dans le log du serveur (« … joined the game »), avec leur tête. Discord accepte 10 cartes par message, une par serveur et une par joueur : quand il n'y a plus de place, les autres joueurs sont écrits sans leur tête. L'image vient de [Minotar](https://minotar.net) : Discord la demande avec le pseudo du joueur.
+
 ### Scores
 
-Modifier un message ne prévient personne. Avec « Mentionner @everyone », le dernier message est donc supprimé puis renvoyé à chaque run, pour que la notification parte. À chaque démarrage, les messages sont comparés à ce qu'ils devraient être et corrigés si besoin : un changement de style s'applique ainsi aux anciennes runs.
+Modifier un message ne prévient personne. Avec « Mentionner @everyone », le dernier message est donc supprimé puis renvoyé à chaque run, pour que la notification parte. À chaque démarrage, les messages sont comparés à ce qu'ils devraient être et corrigés si besoin : un changement de style ou une information de plus s'applique ainsi aux anciennes runs.
 
-### Handicaps par run
+| Information d'un run | D'où elle vient | Anciennes runs |
+| :--- | :--- | :---: |
+| Mort, cause, durée, temps de chacun | log du serveur | oui |
+| Dates, étapes (premier diamant, Nether, End…), nombre de progrès | log du serveur | oui, tant que ses logs existent |
+| Graine du monde | fichier de HardcoreReset | non |
+| Mobs tués, blocs, diamants, distance, cœurs… | statistiques de Minecraft | non |
+| Lieu de la mort et niveau | mod `notifygame-stats` | non |
+| Handicaps reçus | un mod qui écrit `Handicap de Joueur : Myopie, Muet` dans le log | si la ligne y est |
 
-Le message d'un run liste aussi les handicaps reçus par chaque joueur, si un mod les écrit dans le log du serveur sous cette forme :
+Les statistiques d'un run sont la différence entre deux relevés : il en faut un au début et un à la fin, donc elles commencent au run qui suit l'installation. Les relevés bruts sont gardés en entier, pour pouvoir afficher d'autres chiffres plus tard, y compris sur les anciennes runs.
 
-```
-[12:00:00] [Server thread/INFO]: Handicap de Joueur : Myopie, Muet
-```
+### Le mod notifygame-stats (facultatif)
+
+Minecraft n'écrit les statistiques sur le disque que toutes les 5 minutes. Sans ce mod, celles d'un run peuvent donc s'arrêter un peu avant la mort, et sa carte le dit. Avec lui, elles sont écrites à l'instant de la mort, et le lieu et le niveau s'ajoutent à la carte.
+
+Il se met dans le dossier `mods` du serveur (Fabric, Minecraft 26.2, Fabric API), rien n'est à installer chez les joueurs. Le fichier est joint à [chaque version](https://github.com/socrux/NotifyGame/releases/latest), et son code est dans [`minecraft/`](minecraft).
 
 ## Installer
 
@@ -40,7 +51,7 @@ Les fichiers de Pelican sont cherchés dans `/srv/data/pelican`, sinon dans `/va
 
 ## Mettre à jour
 
-Avec le bouton en bas de la page, quand une nouvelle version est publiée. Rien ne se fait sans clic, et l'ancienne version revient toute seule si la nouvelle ne démarre pas. Relancer la commande d'installation fait la même chose. Les réglages, le mot de passe et l'historique sont gardés, y compris depuis la 1.0.
+Avec le bouton en bas de la page : il cherche une nouvelle version, puis l'installe. Tant que la page est ouverte, elle cherche aussi toute seule, toutes les 10 minutes. Rien ne s'installe sans clic, et l'ancienne version revient toute seule si la nouvelle ne démarre pas. Relancer la commande d'installation fait la même chose. Les réglages, le mot de passe et l'historique sont gardés, y compris depuis la 1.0.
 
 L'ancienne version reste dans `/usr/local/bin/mc-discord.ancien`. Pour y revenir plus tard (sauf à la 1.0, qui ne sait pas lire le nouveau mot de passe) :
 
@@ -62,6 +73,7 @@ La commande affiche un nouveau mot de passe, à changer ensuite dans la page. El
 | :--- | :--- |
 | Adresse d'écoute, réglages, webhooks et mot de passe haché | `/etc/mc-discord.json` (lien vers `/var/lib/mc-discord/config.json`) |
 | Historique des scores, message des statuts | `/var/lib/mc-discord/etat.json` |
+| Statistiques brutes de chaque run | `/var/lib/mc-discord/releves/` |
 | Journal du service | `journalctl -u mc-discord` |
 | Journal des mises à jour | `journalctl -u mc-discord-maj` |
 
@@ -94,7 +106,9 @@ Le nom doit mener à la machine. S'il n'est pas public, ajouter `tls internal` d
 python3 -B test_mc_discord.py
 ```
 
-GitHub les lance à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.4` pour `VERSION = "1.4"`). La release est créée si les tests passent.
+Pour refaire le mod, il faut Podman et un serveur Fabric 26.2 déjà lancé une fois : `python3 minecraft/fabriquer.py <dossier du serveur>`.
+
+GitHub lance les tests à chaque envoi. Pour publier une version : changer `VERSION` dans `mc-discord.py`, puis envoyer l'étiquette correspondante (`v1.5` pour `VERSION = "1.5"`). La release est créée si les tests passent.
 
 ## Licence
 

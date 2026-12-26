@@ -77,9 +77,8 @@ f, runs = mcd.suivre(e, latest, None)
 assert [r["num"] for r in runs] == [4] and runs[0]["joueurs"] == {"Bob": 1200}, runs
 f.close()
 
-# --- handicaps reçus pendant un run, en partant d'un état écrit par la 1.1 ; ceux du run suivant n'y sont pas
+# --- handicaps reçus pendant un run ; ceux du run suivant n'y sont pas
 h = mcd.scores_neufs()
-del h["handicaps"]
 runs = mcd.lire_octets(h, (
     srv("10:00:00", "Bob joined the game") + srv("10:00:01", "Handicap de Bob : Sourd") + srv("10:00:02", "<Bob> Handicap de Bob : Faux")
     + srv("10:01:00", "Handicap de Bob : Crises d'épilepsie, Myopie") + srv("10:02:00", "Handicap de Bob : Sourd")
@@ -87,9 +86,55 @@ runs = mcd.lire_octets(h, (
     + reset("10:06:00", 2, "Bob drowned", "1m 0s") + reset("10:07:00", 3, "Bob drowned", "1m 0s")).encode())
 assert [r["handicaps"] for r in runs] == [{"Bob": ["Sourd", "Crises d'épilepsie", "Myopie"]}, {"Bob": ["Muet"]}, {}], runs
 assert mcd.carte_run(runs[0])["fields"] == [
-    {"name": "☠️ Bob", "value": "⏳ 5m 00s\n♿ Sourd\n♿ Crises d'épilepsie\n♿ Myopie", "inline": True}]
+    {"name": "☠️ Bob", "value": "⏳ 5m 00s\n♿ Sourd, Crises d'épilepsie, Myopie", "inline": True}]
 for run in (runs[2], {k: v for k, v in runs[1].items() if k != "handicaps"}):
     assert "♿" not in mcd.en_texte(mcd.carte_run(run))
+
+# --- dates, étapes, lieu et cause de la mort, tirés des logs
+assert [time.strftime("%d %H:%M", time.localtime(r["fin"])) for r in e["runs"][:2]] == ["13 15:10", "14 00:05"]
+assert e["runs"][0]["debut"] is None and e["runs"][1]["debut"] == e["runs"][0]["fin"]
+d = mcd.scores_neufs()
+[run] = mcd.lire_octets(d, (
+    srv("10:00:00", "Bob joined the game") + srv("10:01:00", "Bob has made the advancement [Diamonds!]") + srv("10:02:00", "Bob left the game")
+    + srv("11:00:00", "Alice joined the game") + srv("11:03:00", "Alice has made the advancement [Diamonds!]")
+    + srv("11:03:00", "Alice has completed the challenge [Sniper Duel]") + srv("11:04:00", "Alice has reached the goal [Free the End]")
+    + srv("11:04:30", "<Alice> Bob has made the advancement [The End?]") + srv("11:05:00", "Mort de Alice : the_nether_4 -12 70 3 niveau 8")
+    + reset("11:05:03", 4, "Alice was slain by Wither Skeleton using [Magic Sword]", "7m 3s")).encode())
+assert run["progres"] == {"Bob": {"Diamonds!": 60}, "Alice": {"Diamonds!": 300, "Sniper Duel": 300, "Free the End": 360}}, run  # le temps sans joueur ne compte pas
+vu = mcd.en_texte(mcd.carte_run({**run, "graine": "-42"}))
+assert vu == """💀 Run #4 · Alice · 🗡️ Combat (wither squelette)
+> Alice was slain by Wither Skeleton using [Magic Sword]
+⏱️ Temps survécu : **7m 3s**
+📍 Nether (-12, 70, 3), niveau 8
+🌱 Graine : `-42`
+
+🎯 Étapes
+`1m 00s` 💎 Premier diamant · Bob
+`6m 00s` 🐉 Dragon vaincu · Alice
+
+☠️ Alice
+⏳ 5m 03s
+🏅 3 progrès
+
+👤 Bob
+⏳ 2m 00s
+🏅 1 progrès""", vu
+for mort, attendu in (("Bob drowned", "🌊 Noyade"), ("Bob was slain by Drowned", "🗡️ Combat"), ("Bob was killed by magic", "🧪 Magie"),
+                      ("Bob was fireballed by Ghast", "🏹 Projectile"), ("Bob walked into fire while fighting Zombie", "🔥 Feu"),
+                      ("Bob was squashed by a falling anvil", "🪨 Écrasement"), ("Bob was doomed to fall by Zombie", "🪂 Chute"),
+                      ("Bob was killed by [Intentional Game Design]", "💥 Explosion"), ("Bob fell out of the world", "🕳️ Vide"), (None, "☠️ Mort inconnue")):
+    assert mcd.cause_mort({"mort": mort, "victime": "Bob", "tueur": None})[0] == attendu, mort
+
+# --- statistiques : ce qu'un run ajoute à un cumul, et serveur reparti de zéro
+avant, apres = ({"minecraft:custom": {"minecraft:play_time": t, "minecraft:walk_one_cm": 100_000, "minecraft:swim_one_cm": m, "minecraft:mob_kills": k},
+                 "minecraft:killed": {"minecraft:zombie": 5, "minecraft:cave_spider": k}, "minecraft:mined": {"minecraft:deepslate_diamond_ore": k, "minecraft:stone": 3}}
+                for t, m, k in ((10, 0, 1), (20, 234_500, 4)))
+delta = mcd.difference(apres, avant)
+assert delta["killed"] == {"cave_spider": 3} and delta["mined"] == {"deepslate_diamond_ore": 3}, delta
+assert mcd.lignes_chiffres(mcd.resumer(delta)) == ["🗡️ 3 mobs (araignée venimeuse ×3)", "⛏️ 3 blocs · 3 💎", "🥾 2,3 km"]
+assert mcd.difference(avant, apres)["mined"] == {"deepslate_diamond_ore": 1, "stone": 3} and mcd.lignes_chiffres(mcd.resumer({})) == []
+assert mcd.lignes_chiffres(mcd.resumer({"custom": {"mob_kills": 9, "damage_taken": 95, "damage_dealt": 3, "fish_caught": 2},
+                                        "killed": {"zombie": 2, "creeper": 7}})) == ["🗡️ 9 mobs (creeper ×7)", "💔 5 cœurs en moins", "🎣 2 poissons"]
 
 # --- faux Discord
 recu, reponses = [], []
@@ -99,14 +144,18 @@ def verifier_limites(message):
     """Celles de Discord, qui refuse tout le message si une seule est dépassée."""
     cartes = message.get("embeds", [])
     assert len(message["content"]) <= 2000 and (message["content"] or cartes) and len(cartes) <= 10
-    assert sum(len(c["title"] + c["description"]) + sum(len(x["name"] + x["value"]) for x in c["fields"]) for c in cartes) <= 6000
+    joueurs, cartes = [c for c in cartes if "author" in c], [c for c in cartes if "author" not in c]
+    assert sum(len(c["title"] + c["description"]) + sum(len(x["name"] + x["value"]) for x in c["fields"]) for c in cartes) \
+        + sum(len(c["author"]["name"]) for c in joueurs) <= 6000
+    assert all(re.fullmatch(r"https://[\w./%-]+", c["author"]["icon_url"], re.ASCII) for c in joueurs)
     for c in cartes:
         assert 1 <= len(c["title"]) <= 256 and len(c["description"]) <= 4096 and len(c["fields"]) <= 25, c
         assert all(1 <= len(x["name"]) <= 256 and 1 <= len(x["value"]) <= 1024 for x in c["fields"]), c
 
 
 def texte(message):
-    return "\n".join(filter(None, [message["content"], *map(mcd.en_texte, message.get("embeds", []))]))
+    return "\n".join(filter(None, [message["content"], *(
+        "☺ " + c["author"]["name"] if "author" in c else mcd.en_texte(c) for c in message.get("embeds", []))]))
 
 
 class Discord(http.server.BaseHTTPRequestHandler):
@@ -138,7 +187,7 @@ threading.Thread(target=serveur.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{serveur.server_port}"
 H, P = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "11111111-2222-3333-4444-555555555555"
 mcd.ETAT, mcd.CONFIG = tmp + "/etat/etat.json", tmp + "/cfg.json"
-mcd.VOLUMES, mcd.SAUVEGARDES = tmp + "/vol", tmp + "/bak"
+mcd.VOLUMES, mcd.SAUVEGARDES, mcd.RELEVES = tmp + "/vol", tmp + "/bak", tmp + "/releves"
 mcd.RE_WEBHOOK = re.compile(re.escape(base) + r"/\w+")
 
 # --- alertes : limite de Discord, réseau coupé, option désactivée entre-temps
@@ -155,7 +204,7 @@ assert mcd.envoyer(etat, {"serveurs": {}}) == 0 and not etat["envois"]
 
 # --- scores : un seul message, plusieurs quand il déborde, et seulement ce qui change
 c = mcd.carte_run(r2)
-assert c["title"] == "⚔️ Run #2 · Bob assassiné·e par Alice" and "using [Épée]" in c["description"]
+assert c["title"] == "⚔️ Run #2 · Bob assassiné·e par Alice" and "using [Épée]" in c["description"] and c["color"] == mcd.VIOLET
 assert [x["name"] for x in c["fields"]] == ["⚔️ Alice", "☠️ Bob"], c
 
 
@@ -163,7 +212,7 @@ def salon(annonce=False):
     """Met le salon à jour. Renvoie (méthode, nombre de cartes, @everyone ?) par demande reçue par Discord."""
     recu.clear()
     s["annonce"] = annonce
-    mcd.synchroniser(base + "/salon", s)
+    mcd.synchroniser(base + "/salon", s, mcd.pages_scores(s))
     assert not s["annonce"] and len(s["messages"]) == len(mcd.pages_scores(s))
     return [(methode, corps and len(corps["embeds"]), bool(corps) and corps["allowed_mentions"]["parse"] == ["everyone"])
             for methode, _, corps in recu]
@@ -203,14 +252,19 @@ assert [x[0] for x in salon()] == ["DELETE"] * 3 + ["PATCH"]
 mourir(20)
 s["messages"], s["annonce"], reponses[:] = [], True, [200, 429]
 try:
-    mcd.synchroniser(base + "/salon", s)
+    mcd.synchroniser(base + "/salon", s, mcd.pages_scores(s))
     raise AssertionError("429 attendu")
 except urllib.error.HTTPError as err:
     assert mcd.attente(err) == 7 and len(s["messages"]) == 1 and s["annonce"]
 assert salon(annonce=True) == [("POST", 10, False), ("POST", 6, True)]  # reprend au deuxième, sans doublon
 
 foule = {f"Joueur_tres_long_{i}": 9999 - i for i in range(60)}  # démesuré ou vide : toujours accepté par Discord
-for run in ({**r2, "joueurs": foule, "handicaps": {j: ["Désorientation spatiale"] * 67 for j in foule}},
+plein = mcd.resumer({"custom": dict.fromkeys(("mob_kills", "walk_one_cm", "damage_taken", "damage_dealt", "sleep_in_bed", "traded_with_villager",
+                                             "fish_caught", "animals_bred"), 10**9), "killed": {"wither_skeleton": 10**9}, "mined": {"diamond_ore": 10**9}})
+charge = {**r1, "mort": "x" * 900, "lieu": ["the_nether_1", -10**7, -64, 10**7, 10**4], "graine": "-" + "9" * 19, "debut": 1, "retard": 299}
+for run in ({**charge, "joueurs": foule, "progres": {j: dict.fromkeys(mcd.ETAPES, 99999) for j in foule}, "chiffres": dict.fromkeys(foule, plein)},
+            {**charge, "joueurs": {"Bob": 5}, "progres": {"Bob": dict.fromkeys(mcd.ETAPES, 99999)}, "chiffres": {"Bob": plein}},
+            {**r2, "joueurs": foule, "handicaps": {j: ["Désorientation spatiale"] * 67 for j in foule}},
             {"num": 1, "mort": None, "duree": None, "victime": None, "tueur": None, "joueurs": {}},
             {**r1, "mort": "x" * 900, "joueurs": {"Bob": 5}, "handicaps": {"Bob": [f"Handicap {i}" for i in range(67)]}}):
     pages = mcd.pages_scores({"temps": foule, "runs": [{**run, "victime": j} for j in foule]})
@@ -222,10 +276,11 @@ os.remove(mcd.ETAT)
 # --- le service complet, réglé par la page web : deux serveurs, deux Discord
 for d in (f"vol/{H}/mods", f"vol/{H}/logs", f"vol/{P}/mods", "vol/.trash", f"bak/{P}", "bin"):
     os.makedirs(f"{tmp}/{d}")
-open(f"{tmp}/vol/{H}/mods/hardcorereset-2.5.0.jar", "w").close()
+for fichier in ("mods/hardcorereset-2.5.0.jar", "server.properties"):
+    open(f"{tmp}/vol/{H}/{fichier}", "w").close()
 journal = f"{tmp}/vol/{H}/logs/latest.log"
 with open(journal, "w") as x:
-    x.write(BOOT.format("20:00:00") + srv("20:00:10", "Alice joined the game"))
+    x.write(BOOT.format("20:00:00") + srv("20:00:10", "Alice joined the game") + srv("20:10:10", "Alice has made the advancement [Diamonds!]"))
 
 
 def podman(evenements):
@@ -266,7 +321,7 @@ def connexion(mdp):
 
 
 # --- connexion : rien sans session, cookie protégé, blocage après cinq échecs même avec le bon mot de passe
-for chemin, corps in (("/api/serveurs", None), ("/api/version", None), ("/api/maj", {}), ("/api/mot-de-passe", {}), (f"/api/serveurs/{H}", {})):
+for chemin, corps in (("/api/serveurs", None), ("/api/version", None), ("/api/verifier", {}), ("/api/maj", {}), ("/api/mot-de-passe", {}), (f"/api/serveurs/{H}", {})):
     assert appel(chemin, corps)[0] == 401, chemin
 assert not os.path.exists(mcd.DEMANDE)
 assert "Se connecter" in appel("/")[1] and "webhook" not in appel("/")[1].lower()
@@ -291,7 +346,20 @@ assert list(service.sessions) == [jeton] and "incorrect" in connexion("secret") 
 assert "Max-Age=0" in requete("/api/deconnexion", {})[2] and appel("/api/serveurs")[0] == 401
 jeton = connexion("nouveau-secret")
 
-assert [(s["uuid"], s["mod"]) for s in json.loads(appel("/api/serveurs")[1])] == [(P, False), (H, True)]
+# --- le jeu de chaque serveur : deviné, sinon demandé ; seul Minecraft a des scores
+assert [(s["uuid"], s["mod"], s["jeu"]) for s in json.loads(appel("/api/serveurs")[1])] == [(P, False, None), (H, True, "minecraft")]
+assert all(f'"{jeu}": "{nom}"' in appel("/")[1] for jeu, (nom, _) in mcd.JEUX.items()) and "__JEUX__" not in appel("/")[1]
+for jeu in (None, "tetris", ["minecraft"]):
+    assert "choisir le jeu" in appel(f"/api/serveurs/{P}", {"nom": "P", "jeu": jeu, "alertes": None, "scores": None})[1]
+assert appel(f"/api/serveurs/{P}", {"nom": "P", "jeu": "valheim", "alertes": None, "scores": base + "/scoresP"})[0] == 200
+assert service.cfg["serveurs"][P]["scores"] is None and P not in service.etat["scores"]
+for fichier, jeu in (("CoreKeeperServer", "core-keeper"), ("valheim_server.x86_64", "valheim"), ("FactoryServer.sh", "satisfactory"), ("eula.txt", "minecraft")):
+    open(f"{tmp}/vol/{P}/{fichier}", "w").close()
+    assert mcd.deviner_jeu(P) == jeu
+    if jeu != "minecraft":
+        os.remove(f"{tmp}/vol/{P}/{fichier}")
+service.cfg["serveurs"].clear()
+
 assert appel(f"/api/serveurs/{H}", {"nom": "x"}, genre="text/plain")[0] == 400  # formulaire d'un autre site
 assert "webhook des alertes" in appel(f"/api/serveurs/{P}", {"nom": "P", "alertes": "", "scores": None})[1]
 assert "pas une adresse" in appel(f"/api/serveurs/{P}", {"nom": "P", "alertes": "http://192.168.1.1/x", "scores": None})[1]
@@ -335,14 +403,17 @@ assert appel(f"/api/serveurs/{H}", {"nom": "HC", "everyone": False, "alertes": N
 assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None})[0] == 200
 relance = mcd.Service()
 relance.verifier("nouveau-secret", "ip")
-assert relance.cfg["serveurs"][H] == {"nom": "HC", "everyone": False, "alertes": None, "scores": base + "/scoresH", "statuts": None}
+assert relance.cfg["serveurs"][H] == {"nom": "HC", "jeu": "minecraft", "everyone": False, "alertes": None, "scores": base + "/scoresH", "statuts": None}
 assert relance.cfg["serveurs"][P]["alertes"] is None and len(relance.etat["scores"][H]["runs"]) == 3
 assert os.stat(mcd.CONFIG).st_mode & 0o777 == 0o600
 
 # --- état écrit par la 1.3 : l'ancien bilan devient le message unique, sans prévenir personne
 etat_1_3 = json.load(open(mcd.ETAT))
 for vieux in etat_1_3["scores"].values():
-    del vieux["messages"], vieux["annonce"]
+    for cle in ("messages", "annonce", "lecture", "progres", "lieux", "actif", "debut", "minuit"):
+        del vieux[cle]
+    for run in vieux["runs"]:
+        del run["progres"], run["debut"], run["fin"], run["lieu"]
     vieux["bilan_id"] = "77"
 etat_1_3["envois"] = [{"uuid": H, "type": "run", "texte": {"content": "x"}}, {"uuid": H, "type": "bilan"}]
 mcd.sauver(mcd.ETAT, etat_1_3)
@@ -356,6 +427,52 @@ relance = mcd.Service()
 relance.tour()
 assert not [x for x in recu if x[1] == "scoresH"] and len(relance.etat["scores"][H]["runs"]) == 3  # redémarrer ne renvoie rien
 
+# --- les logs encore là ont été relus : l'ancien run #3 y gagne ses étapes et sa date, sans rien perdre
+sans, _, relu = relance.etat["scores"][H]["runs"]
+assert "progres" not in sans and relu["progres"] == {"Alice": {"Diamonds!": 600}} and relu["joueurs"] == {"Bob": 60, "Alice": 1860}, relu
+assert time.strftime("%H:%M", time.localtime(relu["fin"])) == "20:30" and relance.etat["scores"][H]["lecture"] == mcd.LECTURE
+
+# --- statistiques et graine : seulement pour un run suivi du début à la fin
+ALICE = "aaaaaaaa-0000-3000-8000-000000000001"
+os.makedirs(f"{tmp}/vol/{H}/monde/players/stats")
+with open(f"{tmp}/vol/{H}/usercache.json", "w") as x:
+    json.dump([{"name": "Alice", "uuid": ALICE, "expiresOn": ""}], x)
+
+
+def monde(num, blocs, age=0):
+    """Ce que Minecraft et HardcoreReset ont sur le disque pendant le run `num`."""
+    with open(f"{tmp}/vol/{H}/monde/hardcorereset_state.txt", "w") as x:
+        x.write(f"{num}:-{num}{num}{num}:0")
+    chemin = f"{tmp}/vol/{H}/monde/players/stats/{ALICE}.json"
+    with open(chemin, "w") as x:
+        json.dump({"stats": {"minecraft:custom": {"minecraft:play_time": blocs}, "minecraft:mined": {"minecraft:stone": blocs}}}, x)
+    os.utime(chemin, (time.time() - age,) * 2)
+
+
+def mourir_en_vrai(num, blocs, age=0):
+    """Renvoie la carte du run dans le salon."""
+    monde(num + 1, blocs, age)
+    with open(journal, "a") as x:
+        x.write(reset(f"21:{num}0:00", num, "Alice drowned", f"{num}m 0s"))
+    recu.clear()
+    relance.tour()
+    return next(texte({"content": "", "embeds": [c]}) for _, _, corps in recu if corps for c in corps["embeds"] if f"Run #{num} " in c["title"])
+
+
+monde(4, 100)
+relance = mcd.Service()
+relance.tour()
+vu = mourir_en_vrai(4, 150)
+assert "Graine : `-444`" in vu and "⛏️" not in vu, vu  # suivi en cours de route : pas de chiffres plutôt que des faux
+vu = mourir_en_vrai(5, 1400)
+assert "Graine : `-555`" in vu and "⛏️ 1\u202f250 blocs" in vu and "arrêtés" not in vu, vu
+assert "Chiffres arrêtés 3m 20s avant la fin" in mourir_en_vrai(6, 1500, age=200)
+relance = mcd.Service()
+vu = mourir_en_vrai(7, 1600)  # fini pendant que le service était arrêté
+assert "Graine : `-777`" in vu and "⛏️" not in vu, vu
+assert "⛏️" not in mourir_en_vrai(8, 1700) and "⛏️ 100 blocs" in mourir_en_vrai(9, 1800)
+assert "⛏️ Blocs minés\n🥇 **Alice** · 1\u202f450" in texte(recu[-1][2])
+
 # --- en ligne ou hors ligne : un message par salon, modifié sur place
 mcd.STATUTS = {tmp + "/absent.json", tmp + "/states.json"}
 
@@ -366,27 +483,39 @@ def wings(**statuts):
 
 
 def passage(age=0):
-    """Un passage du service, `age` secondes après le dernier message. Renvoie (méthode, salon, couleur, texte) par demande."""
+    """Un passage du service, `age` secondes après le dernier message. Renvoie (méthode, salon, couleurs, texte) par demande."""
     recu.clear()
     for m in etat["messages"].values():
         m["prochain"] -= age
-    mcd.actualiser_statuts(etat, cfg)
-    return [(methode, salon, corps and corps["embeds"][0]["color"], corps and texte(corps)) for methode, salon, corps in recu]
+    mcd.actualiser_statuts(etat, cfg, lambda uuid, statut: en_jeu.get(uuid) if statut == "running" else None)
+    return [(methode, salon, corps and [c["color"] for c in corps["embeds"]], corps and texte(corps)) for methode, salon, corps in recu]
 
 
+en_jeu = {}
 wings(P="offline")
 cfg = {"serveurs": {H: {"nom": "Hardcore", "statuts": base + "/salon"}, P: {"nom": "Prominence", "statuts": base + "/salon"},
                     "ancien": {"nom": "réglé par la 1.1", "alertes": None, "scores": None}}}
 etat = {"messages": {}}
-[(methode, salon, couleur, vu)] = passage()
-assert (methode, salon, couleur) == ("POST", "salon", mcd.ORANGE) and vu.endswith("🟢 Hardcore\n**En ligne**\n\n🔴 Prominence\n**Hors ligne**"), vu
+[(methode, salon, couleurs, vu)] = passage()
+assert (methode, salon, couleurs) == ("POST", "salon", [mcd.VERT, mcd.ROUGE]) and vu.endswith("🟢 Hardcore\n**En ligne**\n🔴 Prominence\n**Hors ligne**"), vu
 assert passage() == []  # rien n'a changé
 wings(P="starting")
 [(methode, _, _, vu)] = passage()
 assert methode == "PATCH" and "🟡 Prominence\n**Démarre…**" in vu
 wings(P="running")
-[(_, _, couleur, vu)] = passage()
-assert couleur == mcd.VERT and re.search(r"🟢 Prominence\n\*\*En ligne\*\*\ndémarré <t:\d+:R>$", vu), vu
+[(_, _, couleurs, vu)] = passage()
+assert couleurs == [mcd.VERT] * 2 and re.search(r"🟢 Prominence\n\*\*En ligne\*\*, démarré <t:\d+:R>$", vu), vu
+en_jeu = {H: ["Alice", "Bob"], P: []}
+[(methode, _, couleurs, vu)] = passage()
+assert methode == "PATCH" and couleurs == [mcd.VERT] * 4 and "👥 2 joueurs en jeu\n☺ Alice\n☺ Bob\n🟢 Prominence" in vu and vu.endswith("👥 Personne en jeu"), vu
+assert passage() == []
+en_jeu = {H: [f"Joueur_{i}" for i in range(100)], P: ["Zoé"]}  # Discord : 10 cartes ; les autres sont dans le texte
+[(_, _, couleurs, vu)] = passage()
+assert len(couleurs) == 10 and vu.count("☺") == 8 and "👥 100 joueurs en jeu, dont `Joueur_8`, " in vu and vu.endswith("👥 1 joueur en jeu : `Zoé`"), vu
+en_jeu = {P: ["Zoé"]}
+assert passage()[0][3].endswith("👥 1 joueur en jeu\n☺ Zoé")
+en_jeu = {}
+passage()
 assert [x[0] for x in passage(age=601)] == ["PATCH"]  # la date « Vérifié » avance même sans changement
 etat = json.loads(json.dumps(etat))
 assert passage() == []
@@ -394,8 +523,8 @@ assert passage() == []
 m["texte"] = m.pop("champs")
 assert [x[0] for x in passage()] == ["PATCH"]  # le message de la 1.2 prend le nouveau style sans attendre
 os.utime(tmp + "/states.json", (time.time() - 300,) * 2)
-[(_, _, couleur, vu)] = passage()
-assert couleur == mcd.GRIS and vu.count("⚪") == 2  # Wings arrêté : on ne prétend pas savoir
+[(_, _, couleurs, vu)] = passage()
+assert couleurs == [mcd.GRIS] * 2 and vu.count("⚪") == 2  # Wings arrêté : on ne prétend pas savoir
 wings(P="running")
 reponses[:] = [404]
 assert [x[0] for x in passage()] == ["PATCH", "POST"]  # message supprimé à la main
@@ -413,6 +542,35 @@ service.prochaine_alerte = 0
 service.tour()
 assert [x[:2] for x in recu if x[1] == "salon"] == [("POST", "salon")] and json.load(open(mcd.ETAT))["messages"]
 assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None, "statuts": None})[0] == 200
+
+dix = {**service.cfg, "serveurs": {str(i): {**mcd.NON_REGLE, "statuts": base + "/plein"} for i in range(10)}}
+service.cfg, garde = dix, service.cfg
+assert "10 serveurs au plus" in appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None, "statuts": base + "/plein"})[1]
+service.cfg = garde
+
+# --- joueurs connectés : lus dans les logs, même sans les scores
+S = "99999999-2222-4333-8444-555555555555"
+service.cfg["serveurs"][S] = {**mcd.NON_REGLE, "jeu": "minecraft"}
+os.makedirs(f"{tmp}/vol/{S}/logs")
+direct = f"{tmp}/vol/{S}/logs/latest.log"
+assert service.presents(S, "running") is None  # aucun log : on ne prétend pas que c'est vide
+service.presents(S, "offline")
+with gzip.open(f"{tmp}/vol/{S}/logs/2026-01-01-1.log.gz", "wt") as x:
+    x.write(srv("23:00:00", "Alice joined the game") + srv("23:10:00", "chloé_2 joined the game"))
+with open(direct, "w") as x:
+    x.write(srv("00:01:00", "Bob joined the game") + srv("00:02:00", "<Bob> Zed joined the game"))
+assert service.presents(S, "running") == ["Alice", "Bob", "chloé_2"]
+with open(direct, "a") as x:
+    x.write(srv("00:03:00", "Alice left the game"))
+assert service.presents(S, "running") == ["Bob", "chloé_2"]
+ouvert = service.presences[S][1]
+assert service.presents(S, "offline") is None and ouvert.closed and S not in service.presences
+with open(direct, "w") as x:  # relancé après un crash : personne n'a « left the game »
+    x.write("[00:05:00] [main/INFO]: Loading Minecraft\n" + srv("00:06:00", "Bob joined the game"))
+assert service.presents(S, "running") == ["Bob"]
+service.cfg["serveurs"][S]["jeu"] = "valheim"
+assert service.presents(S, "running") is None
+del service.cfg["serveurs"][S]
 
 # --- faux GitHub et faux systemctl
 github = {}
@@ -478,6 +636,11 @@ publier("99.1", "import sys; sys.exit('Échec, version précédente remise en pl
 assert resultat_maj() == ("erreur", "Mise à jour impossible : version précédente remise en place : boum")
 mcd.sauver(mcd.RESULTAT, {"etat": "en cours", "texte": "", "date": time.time() - 3600})
 assert not json.loads(appel("/api/version")[1])["en_cours"]  # une mise à jour coupée ne bloque pas le bouton
+publier("99.2", nouveau)
+assert json.loads(appel("/api/version")[1])["publiee"] == "99.0"  # GitHub n'est pas redemandé à chaque lecture de la page…
+assert appel("/api/verifier", {})[0] == 200 and json.loads(appel("/api/version")[1])["publiee"] == "99.2"  # …sauf avec le bouton
+publier("../../ailleurs", nouveau)
+assert "Vérification impossible" in appel("/api/verifier", {})[1] and json.loads(appel("/api/version")[1])["publiee"] == "99.2"
 
 
 # --- reprise d'une 1.0 : même adresse, même mot de passe, webhooks et historique intacts, sans question
