@@ -90,6 +90,18 @@ assert mcd.carte_run(runs[0])["fields"] == [
 for run in (runs[2], {k: v for k, v in runs[1].items() if k != "handicaps"}):
     assert "♿" not in mcd.en_texte(mcd.carte_run(run))
 
+# --- une annonce de reset seule, sans mort ni durée, ne vient pas de HardcoreReset : le run continue
+for suite in (BOOT.format("10:30:00"), srv("10:30:00", "A new world has been generated. Good luck."), ""):
+    faux = mcd.scores_neufs()
+    faux["minuit"] = 0
+    runs = mcd.lire_octets(faux, (
+        reset("09:00:00", 17, "Bob drowned", "5m 0s") + srv("10:00:00", "Bob joined the game") + srv("10:05:00", "Bob has made the advancement [Diamonds!]")
+        + srv("10:05:00", "Handicap de Bob : Muet") + srv("10:20:00", "WORLD RESET - run #97 is over") + suite
+        + reset("10:40:00", 18, "Bob drowned", "40m 0s")).encode())
+    assert [r["num"] for r in runs] == [r["num"] for r in faux["runs"]] == [17, 18], runs
+    assert runs[1]["progres"] == {"Bob": {"Diamonds!": 300}} and runs[1]["handicaps"] == {"Bob": ["Muet"]} and runs[1]["debut"] == 9 * 3600, runs[1]
+    assert runs[1]["joueurs"] == {"Bob": 1200 if "main" in suite else 2400}, runs[1]
+
 # --- dates, étapes, lieu et cause de la mort, tirés des logs
 assert [time.strftime("%d %H:%M", time.localtime(r["fin"])) for r in e["runs"][:2]] == ["13 15:10", "14 00:05"]
 assert e["runs"][0]["debut"] is None and e["runs"][1]["debut"] == e["runs"][0]["fin"]
@@ -618,6 +630,20 @@ assert [(r["num"], r["duree"], r.get("graine")) for r in suivi["runs"]] == [(77,
 assert "Runs terminés : **4**" in texte(recu[-1][2]) and suivi["lecture"] == mcd.LECTURE
 relancer(V)
 assert len(suivi["runs"]) == 4
+suivi["runs"].append({**suivi["runs"][0], "num": 97, "mort": None, "duree": None})  # écrit par la 1.7 et avant
+with open(f"{tmp}/vol/{V}/logs/latest.log") as avant, gzip.open(f"{tmp}/vol/{V}/logs/2026-01-03-1.log.gz", "wt") as x:
+    x.write(avant.read())
+with gzip.open(f"{tmp}/vol/{V}/logs/2026-01-04-1.log.gz", "wt") as x:
+    x.write(BOOT.format("09:59:00") + srv("10:00:00", "Zoé joined the game") + srv("10:00:01", "Handicap de Zoé : Muet") + srv("10:20:00", "Zoé left the game"))
+with open(f"{tmp}/vol/{V}/logs/latest.log", "w") as x:
+    x.write(BOOT.format("19:59:00") + srv("20:00:00", "Bob joined the game"))
+relancer(V)
+assert [r["num"] for r in suivi["runs"]] == [77, 0, 1, 0], suivi["runs"]
+assert "👤 Zoé" in texte(recu[-1][2]) and suivi["temps"] == {"Bob": 0, "Zoé": 1200} and suivi["handicaps"] == {"Zoé": ["Muet"]} and list(suivi["sessions"]) == ["Bob"], suivi
+with open(f"{tmp}/vol/{V}/logs/latest.log", "a") as x:
+    x.write(srv("20:10:00", "Bob left the game"))
+service.tour()
+assert suivi["temps"] == {"Bob": 600, "Zoé": 1200}, suivi["temps"]  # aucune ligne lue deux fois ni perdue
 assert appel(f"/api/serveurs/{V}", {"nom": "V", "alertes": None, "scores": None, "statuts": None})[0] == 200
 assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None, "statuts": None})[0] == 200
 

@@ -29,7 +29,7 @@ import zipfile
 import zlib
 from collections import Counter
 
-VERSION = "1.7"
+VERSION = "1.8"
 RELEASES = "https://api.github.com/repos/socrux/NotifyGame/releases/latest"
 FICHIER = "https://github.com/socrux/NotifyGame/releases/download/v{}/mc-discord.py"
 
@@ -59,7 +59,7 @@ JEUX = {
 }
 CARTES = 10  # au plus dans un message Discord
 TETES = "https://minotar.net/helm/{}/64.png"  # chargée par Discord, pas par ce service ; tête par défaut si le pseudo est inconnu
-LECTURE = 2  # à augmenter quand lire_ligne note quelque chose de plus : les logs sont relus pour compléter les anciennes runs
+LECTURE = 3  # à augmenter quand lire_ligne change : les logs sont relus pour compléter les anciennes runs
 
 RE_LIGNE = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\] \[(.+?)/[A-Z]+\]:?\s*(.*)$")
 RE_COULEUR = re.compile(r"§.")
@@ -106,14 +106,23 @@ def completer(runs, sources):
 
 def fusionner(connus, lus):
     """Les runs déjà connus, complétés, plus ceux que les logs ont en plus. Ceux qui n'ont plus de logs sont les plus anciens."""
+    connus = [r for r in connus if r["mort"] or r["duree"]]  # avant la 1.8, une annonce seule comptait pour un run
     completer(connus, lus)
     gardes, dans_logs = {cle_run(r): r for r in connus}, {cle_run(r) for r in lus}
     return [r for r in connus if cle_run(r) not in dans_logs] + [gardes.get(cle_run(r), r) for r in lus]
 
 
+def reprendre(ancien, lu):
+    """L'état relu dans les logs, avec les runs qui n'y sont plus et les messages du salon."""
+    return {**lu, **{cle: ancien[cle] for cle in ("messages", "annonce", "relance", "bilan_id") if cle in ancien},
+            "runs": fusionner(ancien.get("runs", []), lu["runs"])}
+
+
 def finir_run(e):
-    """Enregistre le run du bloc en cours. Renvoie None s'il est déjà connu."""
+    """Enregistre le run du bloc en cours. Renvoie None s'il est déjà connu, ou si rien n'a suivi l'annonce."""
     run, e["bloc"] = e["bloc"], None
+    if "joueurs" not in run:
+        return None
     mort = run["mort"] or ""
     premier = mort.split()[0] if mort else None
     run["victime"] = premier if premier in e["connus"] else None
@@ -159,17 +168,18 @@ def lire_ligne(e, ligne):
         return None
     if m := re.fullmatch(r"WORLD RESET - run #(\d+) is over", msg):
         fini = finir_run(e) if e["bloc"] else None
-        fermer_sessions(e, e["horloge"], garder=True)
-        instant = None if e["minuit"] is None else e["minuit"] + seconde
-        e["bloc"] = {"num": int(m[1]), "mort": None, "duree": None, "joueurs": e["temps"], "debut": e["debut"], "fin": instant,
-                     **{cle: e[cle] for cle in ("handicaps", "progres", "lieux")}}
-        e.update(temps={}, handicaps={}, progres={}, lieux={}, actif=0, debut=instant)
+        e["bloc"] = {"num": int(m[1]), "mort": None, "duree": None}
         return fini
     if e["bloc"]:
+        if msg.startswith("A new world has been generated"):
+            return finir_run(e)
+        if "joueurs" not in e["bloc"]:  # HardcoreReset écrit toujours la mort et la durée ; une annonce seule est un essai, le run continue
+            fermer_sessions(e, e["horloge"], garder=True)
+            instant = None if e["minuit"] is None else e["minuit"] + seconde
+            e["bloc"].update(joueurs=e["temps"], debut=e["debut"], fin=instant, **{cle: e[cle] for cle in ("handicaps", "progres", "lieux")})
+            e.update(temps={}, handicaps={}, progres={}, lieux={}, actif=0, debut=instant)
         if m := re.fullmatch(r"Time spent on that world:\s*(.+)", msg):
             e["bloc"]["duree"] = m[1]
-            return finir_run(e)
-        if msg.startswith("A new world has been generated"):
             return finir_run(e)
         if e["bloc"]["mort"] is None:
             e["bloc"]["mort"] = msg
@@ -902,9 +912,9 @@ class Service:
             self.ouverts[uuid], runs = suivre(e, f"{VOLUMES}/{uuid}/logs/latest.log", direct)
             change = change or position != (e["inode"], e["position"])
             if e["lecture"] != LECTURE:
-                relu = importer(None, f"{VOLUMES}/{uuid}/logs")
-                e["runs"] = fusionner(e["runs"], relu["runs"])  # des logs ont pu être ajoutés à la main depuis
-                e.update({cle: relu[cle] for cle in ("progres", "lieux", "actif", "debut", "lecture")})
+                e.update(reprendre(e, importer(None, f"{VOLUMES}/{uuid}/logs")))  # des logs ont pu être ajoutés à la main depuis
+                if f := self.ouverts.pop(uuid):  # rouvert au prochain tour, là où la relecture s'est arrêtée
+                    f.close()
                 change = True
             for run in runs:
                 print(f"{serveur['nom']} : run #{run['num']} terminé, {run['mort']}")
@@ -1014,10 +1024,7 @@ class Service:
             nouveau = importer(demande.get("archive"), f"{VOLUMES}/{uuid}/logs")
         with self.verrou:
             if nouveau:
-                ancien = self.etat["scores"].get(uuid, {})
-                nouveau["messages"] = ancien.get("messages", [])
-                nouveau["runs"] = fusionner(ancien.get("runs", []), nouveau["runs"])  # graine et statistiques ne sont pas dans les logs
-                self.etat["scores"][uuid] = nouveau
+                self.etat["scores"][uuid] = reprendre(self.etat["scores"].get(uuid, {}), nouveau)
                 if f := self.ouverts.pop(uuid, None):
                     f.close()
             if serveur["scores"] != avant["scores"] and uuid in self.etat["scores"]:
