@@ -16,6 +16,8 @@ Pour Minecraft, le message montre aussi les joueurs connectés, lus dans le log 
 
 ### Scores
 
+Avant le podium, une carte montre la run en cours : ses joueurs, leurs handicaps et les étapes déjà atteintes. Elle est mise à jour en quelques secondes.
+
 Modifier un message ne prévient personne. Avec « Mentionner @everyone », le dernier message est donc supprimé puis renvoyé à chaque run, pour que la notification parte. À chaque démarrage, les messages sont comparés à ce qu'ils devraient être et corrigés si besoin : un changement de style ou une information de plus s'applique ainsi aux anciennes runs.
 
 | Information d'un run | D'où elle vient | Anciennes runs |

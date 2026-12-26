@@ -278,8 +278,9 @@ for run in ({**charge, "joueurs": foule, "progres": {j: dict.fromkeys(mcd.ETAPES
             {**r2, "joueurs": foule, "handicaps": {j: ["Désorientation spatiale"] * 67 for j in foule}},
             {"num": 1, "mort": None, "duree": None, "victime": None, "tueur": None, "joueurs": {}},
             {**r1, "mort": "x" * 900, "joueurs": {"Bob": 5}, "handicaps": {"Bob": [f"Handicap {i}" for i in range(67)]}}):
-    pages = mcd.pages_scores({"temps": foule, "runs": [{**run, "victime": j} for j in foule]})
-    assert sum(len(p["embeds"]) for p in pages) == 61
+    pages = mcd.pages_scores({**mcd.scores_neufs(), "temps": foule, "debut": 1, "handicaps": run.get("handicaps", {}), "progres": run.get("progres", {}),
+                             "runs": [{**run, "victime": j} for j in foule]})
+    assert sum(len(p["embeds"]) for p in pages) == 62
     for page in pages:
         verifier_limites({**page, "content": "@everyone " + page["content"]})
 os.remove(mcd.ETAT)
@@ -384,7 +385,24 @@ recu.clear()
 service.tour()
 assert [(r[1], texte(r[2]).split("\n")[0]) for r in recu] == [
     ("alertesP", "🔔 Alertes activées pour **Prominence**"), ("scoresH", "🚨 **WORLD RESET — Run #2**")], recu
-assert [x["title"][:8] for x in recu[1][2]["embeds"]] == ["💀 Run #1", "⚔️ Run #", "🏆 PODIUM"]  # sans @everyone : rien de neuf
+assert [x["title"][:8] for x in recu[1][2]["embeds"]] == ["💀 Run #1", "⚔️ Run #", "🟢 Run #3", "🏆 PODIUM"]  # sans @everyone : rien de neuf
+
+# --- run en cours : handicaps, étapes et joueurs visibles sans attendre la mort, et message modifié seulement si la carte change
+def en_direct(*lignes):
+    with open(journal, "a") as x:
+        x.writelines(srv("20:20:00", ligne) for ligne in lignes)
+    recu.clear()
+    service.tour()
+    assert all(corps["allowed_mentions"]["parse"] == [] for _, _, corps in recu)
+    return [(methode, next(mcd.en_texte(c) for c in corps["embeds"] if "en cours" in c["title"])) for methode, salon, corps in recu if salon == "scoresH"]
+
+
+[(methode, vu)] = en_direct("Handicap de Alice : Myopie", "Handicap de Alice : Surdité, Myopie")
+assert methode == "PATCH" and vu.startswith("🟢 Run #3 en cours\n") and "💎 Premier diamant · Alice\n\n👤 Alice\n♿ Myopie, Surdité\n🏅 1 progrès\n" in vu, vu
+assert en_direct("<Alice> coucou", "Handicap de Alice : Myopie") == []
+assert "👤 Zoé\n♿ Muet" in en_direct("Zoé joined the game", "Handicap de Zoé : Muet")[0][1]
+en_direct("Zoé left the game")
+assert mcd.carte_en_cours(mcd.scores_neufs()) is None  # personne n'a encore joué
 
 with open(journal, "a") as x:
     x.write(reset("20:30:10", 3, "Alice was blown up by Creeper", "30m 0s"))
@@ -432,7 +450,7 @@ relance = mcd.Service()
 recu.clear()
 relance.tour()
 [(methode, salon_scores, corps)] = [x for x in recu if x[1] == "scoresH"]
-assert methode == "PATCH" and corps["allowed_mentions"]["parse"] == [] and len(corps["embeds"]) == 4 and not relance.etat["envois"]
+assert methode == "PATCH" and corps["allowed_mentions"]["parse"] == [] and len(corps["embeds"]) == 5 and not relance.etat["envois"]
 recu.clear()
 relance = mcd.Service()
 relance.tour()
@@ -440,7 +458,7 @@ assert not [x for x in recu if x[1] == "scoresH"] and len(relance.etat["scores"]
 
 # --- les logs encore là ont été relus : l'ancien run #3 y gagne ses étapes et sa date, sans rien perdre
 sans, _, relu = relance.etat["scores"][H]["runs"]
-assert "progres" not in sans and relu["progres"] == {"Alice": {"Diamonds!": 600}} and relu["joueurs"] == {"Bob": 60, "Alice": 1860}, relu
+assert "progres" not in sans and relu["progres"] == {"Alice": {"Diamonds!": 600}} and relu["joueurs"] == {"Bob": 60, "Alice": 1860, "Zoé": 0}, relu
 assert time.strftime("%H:%M", time.localtime(relu["fin"])) == "20:30" and relance.etat["scores"][H]["lecture"] == mcd.LECTURE
 
 # --- statistiques et graine : seulement pour un run suivi du début à la fin

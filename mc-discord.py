@@ -29,7 +29,7 @@ import zipfile
 import zlib
 from collections import Counter
 
-VERSION = "1.6"
+VERSION = "1.7"
 RELEASES = "https://api.github.com/repos/socrux/NotifyGame/releases/latest"
 FICHIER = "https://github.com/socrux/NotifyGame/releases/download/v{}/mc-discord.py"
 
@@ -454,6 +454,22 @@ def carte_run(run):
     return carte(titre, "\n".join(lignes), VIOLET if tueur else ROUGE, champs)
 
 
+def carte_en_cours(e):
+    """Le run pas encore fini, ou None si personne n'y a joué. Sans durées : le message serait modifié sans arrêt."""
+    joueurs = sorted({*e["temps"], *e["sessions"], *e["handicaps"]}, key=str.lower)
+    if not joueurs:
+        return None
+    champs = champ_etapes(e["progres"])
+    for joueur in joueurs[:24]:
+        details = [f"♿ {', '.join(recus)}"] if (recus := e["handicaps"].get(joueur)) else []
+        if joueur in e["progres"]:
+            details.append(f"🏅 {len(e['progres'][joueur])} progrès")
+        champs.append(champ(f"👤 {joueur}", details, 3400 // min(24, len(joueurs)) if len(joueurs) > 3 else 1024))
+    numero = f" #{e['runs'][-1]['num'] + 1}" if e["runs"] else ""
+    depuis = f"📅 <t:{e['debut']}:d> <t:{e['debut']}:t>, <t:{e['debut']}:R>" if e["debut"] else ""
+    return carte(f"🟢 Run{numero} en cours", depuis, VERT, champs)
+
+
 def classement(titre, scores, montrer, maximum):
     """Une ligne pleine largeur : en colonnes, tout se coupe dès que la fenêtre de Discord est étroite."""
     places = [f"{'🥇🥈🥉'[i] if i < 3 else f'{i + 1}.'} **{nom}** {montrer(n)}".replace(" ", "\u00a0")  # une place ne se coupe pas
@@ -498,7 +514,7 @@ def carte_podium(e):
 def pages_scores(e):
     """Tout le salon : les runs du plus ancien au plus récent, puis le podium, en aussi peu de messages que possible."""
     pages, place = [], 0
-    for c in [*map(carte_run, e["runs"]), carte_podium(e)]:
+    for c in filter(None, [*map(carte_run, e["runs"]), carte_en_cours(e), carte_podium(e)]):
         taille = len(c["title"] + c["description"]) + sum(len(x["name"] + x["value"]) for x in c["fields"])
         if not pages or len(pages[-1]["embeds"]) == CARTES or taille > place:  # Discord : 6000 caractères par message
             pages.append({"content": "", "embeds": []})
@@ -867,6 +883,7 @@ class Service:
             if not os.path.exists(f"{RELEVES}/{uuid}/depart.json"):
                 self.relever(uuid)
         self.ouverts = {}  # uuid → latest.log ouvert
+        self.en_cours = {}  # uuid → carte du run en cours, pour ne modifier le message que si elle change
         self.presences = {}  # uuid → (lecture en cours, latest.log ouvert), pour les joueurs connectés
         self.verrou = threading.Lock()
         self.prochain_envoi = self.prochains_scores = self.prochaine_alerte = self.prochaine_version = 0
@@ -891,6 +908,9 @@ class Service:
                 change = True
             for run in runs:
                 print(f"{serveur['nom']} : run #{run['num']} terminé, {run['mort']}")
+            if self.en_cours.get(uuid) != (en_cours := carte_en_cours(e)):
+                self.en_cours[uuid] = en_cours
+                self.a_publier.add(uuid)
             if runs:
                 self.relever(uuid, runs[0], bool(direct) and len(runs) == 1)
                 self.a_publier.add(uuid)
