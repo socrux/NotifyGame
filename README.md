@@ -35,6 +35,10 @@ Minecraft n'écrit les statistiques sur le disque que toutes les 5 minutes. Sans
 
 Il se met dans le dossier `mods` du serveur (Fabric, Minecraft 26.2, Fabric API), rien n'est à installer chez les joueurs. Le fichier est joint à [chaque version](https://github.com/socrux/NotifyGame/releases/latest), et son code est dans [`minecraft/`](minecraft).
 
+### Relancer les messages
+
+Le bouton « Relancer les messages » d'un serveur relit ses logs, supprime ses messages de scores et de statuts, puis les renvoie en bas de leur salon, sans @everyone. Des runs dont les logs ont été ajoutés à la main dans le dossier `logs` du serveur sont donc retrouvées. Seuls les messages que NotifyGame a gardés en mémoire peuvent être supprimés : ceux d'un ancien outil s'enlèvent à la main.
+
 ## Installer
 
 Sur la machine où tourne Wings (systemd, Podman, Python 3.12 ou plus, aucune autre dépendance) :

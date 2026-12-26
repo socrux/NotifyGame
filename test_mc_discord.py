@@ -125,6 +125,17 @@ for mort, attendu in (("Bob drowned", "🌊 Noyade"), ("Bob was slain by Drowned
                       ("Bob was killed by [Intentional Game Design]", "💥 Explosion"), ("Bob fell out of the world", "🕳️ Vide"), (None, "☠️ Mort inconnue")):
     assert mcd.cause_mort({"mort": mort, "victime": "Bob", "tueur": None})[0] == attendu, mort
 
+# --- dates et podium : jour écrit une seule fois, et deux runs de même numéro comptent tous les deux
+soir = int(time.mktime((2026, 12, 25, 21, 0, 0, 0, 0, -1)))
+court = {"num": 1, "mort": "Bob drowned", "victime": "Bob", "tueur": None, "duree": "10m 0s", "joueurs": {"Bob": 7380}, "debut": soir, "fin": soir + 600}
+assert "📅 25/12/2026 21:00 → 21:10" in mcd.en_texte(mcd.carte_run(court))
+assert "📅 25/12/2026 21:00 → 26/12/2026 01:00" in mcd.en_texte(mcd.carte_run({**court, "fin": soir + 4 * 3600}))
+assert "📅 25/12/2026 21:10" in mcd.en_texte(mcd.carte_run({**court, "debut": None}))
+podium = mcd.en_texte(mcd.carte_podium({"temps": {}, "runs": [court, {**court, "duree": "20m 0s"}]})).replace("\u00a0", " ")
+assert "Survie moyenne : **15m 00s**" in podium and "🥇 **Run #1** 20m 00s · 🥈 **Run #1** 10m 00s" in podium, podium
+assert mcd.carte_podium({"temps": {}, "runs": []})["fields"] == []  # aucune run : pas de rubriques vides
+assert "🥇 **Bob** 4h 06m\n" in podium and "☠️ Morts\n🥇 **Bob** 2\n" in podium, podium
+
 # --- statistiques : ce qu'un run ajoute à un cumul, et serveur reparti de zéro
 avant, apres = ({"minecraft:custom": {"minecraft:play_time": t, "minecraft:walk_one_cm": 100_000, "minecraft:swim_one_cm": m, "minecraft:mob_kills": k},
                  "minecraft:killed": {"minecraft:zombie": 5, "minecraft:cave_spider": k}, "minecraft:mined": {"minecraft:deepslate_diamond_ore": k, "minecraft:stone": 3}}
@@ -321,7 +332,7 @@ def connexion(mdp):
 
 
 # --- connexion : rien sans session, cookie protégé, blocage après cinq échecs même avec le bon mot de passe
-for chemin, corps in (("/api/serveurs", None), ("/api/version", None), ("/api/verifier", {}), ("/api/maj", {}), ("/api/mot-de-passe", {}), (f"/api/serveurs/{H}", {})):
+for chemin, corps in (("/api/serveurs", None), ("/api/version", None), ("/api/verifier", {}), ("/api/maj", {}), ("/api/mot-de-passe", {}), (f"/api/serveurs/{H}", {}), (f"/api/serveurs/{H}/relancer", {})):
     assert appel(chemin, corps)[0] == 401, chemin
 assert not os.path.exists(mcd.DEMANDE)
 assert "Se connecter" in appel("/")[1] and "webhook" not in appel("/")[1].lower()
@@ -471,7 +482,7 @@ relance = mcd.Service()
 vu = mourir_en_vrai(7, 1600)  # fini pendant que le service était arrêté
 assert "Graine : `-777`" in vu and "⛏️" not in vu, vu
 assert "⛏️" not in mourir_en_vrai(8, 1700) and "⛏️ 100 blocs" in mourir_en_vrai(9, 1800)
-assert "⛏️ Blocs minés\n🥇 **Alice** · 1\u202f450" in texte(recu[-1][2])
+assert "⛏️ Blocs minés\n🥇 **Alice** 1\u202f450" in texte(recu[-1][2]).replace("\u00a0", " ")
 
 # --- en ligne ou hors ligne : un message par salon, modifié sur place
 mcd.STATUTS = {tmp + "/absent.json", tmp + "/states.json"}
@@ -541,6 +552,55 @@ recu.clear()
 service.prochaine_alerte = 0
 service.tour()
 assert [x[:2] for x in recu if x[1] == "salon"] == [("POST", "salon")] and json.load(open(mcd.ETAT))["messages"]
+
+# --- « Relancer les messages » : supprimés puis renvoyés en bas du salon, sans @everyone, et repris après une erreur
+def relancer(uuid, *codes):
+    recu.clear()
+    assert appel(f"/api/serveurs/{uuid}/relancer", {})[0] == 200
+    reponses[:] = codes
+    service.tour()
+    vu = [x[:2] for x in recu]
+    assert not any("@everyone" in (x[2] or {}).get("content", "") for x in recu)
+    return vu
+
+
+assert relancer(P) == [("DELETE", "salon"), ("POST", "salon")]
+assert relancer(P, 200, 500) == [("DELETE", "salon"), ("POST", "salon")]  # supprimé, mais pas renvoyé…
+recu.clear()
+service.etat["messages"][base + "/salon"]["prochain"] = service.prochaine_alerte = 0
+service.tour()
+assert [x[:2] for x in recu] == [("POST", "salon")]  # … le tour suivant finit le travail
+scores = service.etat["scores"][H]
+garde, service.cfg = service.cfg, {**service.cfg, "serveurs": {**service.cfg["serveurs"], H: {**service.cfg["serveurs"][H], "scores": base + "/scoresH"}}}
+scores["messages"] = [["vieux1", "x"], ["vieux2", "x"]]
+service.prochains_scores = 0
+assert relancer(H) == [("DELETE", "scoresH")] * 2 + [("POST", "scoresH")] * len(scores["messages"]) and scores["messages"] and not scores["relance"]
+assert relancer(H, 500)[0] == ("DELETE", "scoresH") and scores["relance"] and H in service.a_publier
+service.prochains_scores = 0
+service.tour()
+assert not scores["relance"] and H not in service.a_publier
+service.cfg = {**garde, "serveurs": {**garde["serveurs"], H: {**garde["serveurs"][H], "scores": None, "statuts": None}}}
+assert "ni scores ni statuts" in appel(f"/api/serveurs/{H}/relancer", {})[1]
+service.cfg = garde
+
+# --- logs ajoutés à la main après l'activation des scores : retrouvés avec « Relancer », sans perdre ni doubler les runs connus
+V = "88888888-2222-4333-8444-555555555555"
+os.makedirs(f"{tmp}/vol/{V}/logs")
+with open(f"{tmp}/vol/{V}/logs/latest.log", "w") as x:
+    x.write(srv("20:00:00", "Bob joined the game") + reset("20:30:00", 0, "Bob drowned", "30m 0s"))
+assert appel(f"/api/serveurs/{V}", {"nom": "V", "jeu": "minecraft", "alertes": None, "scores": base + "/scoresV", "statuts": None})[0] == 200
+service.tour()
+suivi = service.etat["scores"][V]
+suivi["runs"][0]["graine"] = "42"
+suivi["runs"].insert(0, {**suivi["runs"][0], "num": 77, "mort": "sans log"})
+with gzip.open(f"{tmp}/vol/{V}/logs/2026-01-02-1.log.gz", "wt") as x:
+    x.write(srv("10:00:00", "Bob joined the game") + reset("10:10:00", 0, "Bob drowned", "10m 0s") + reset("10:20:00", 1, "Bob burned to death", "10m 0s"))
+relancer(V)
+assert [(r["num"], r["duree"], r.get("graine")) for r in suivi["runs"]] == [(77, "30m 0s", "42"), (0, "10m 0s", None), (1, "10m 0s", None), (0, "30m 0s", "42")], suivi["runs"]
+assert "Runs terminés : **4**" in texte(recu[-1][2]) and suivi["lecture"] == mcd.LECTURE
+relancer(V)
+assert len(suivi["runs"]) == 4
+assert appel(f"/api/serveurs/{V}", {"nom": "V", "alertes": None, "scores": None, "statuts": None})[0] == 200
 assert appel(f"/api/serveurs/{P}", {"nom": "Prominence", "alertes": None, "scores": None, "statuts": None})[0] == 200
 
 dix = {**service.cfg, "serveurs": {str(i): {**mcd.NON_REGLE, "statuts": base + "/plein"} for i in range(10)}}

@@ -29,7 +29,7 @@ import zipfile
 import zlib
 from collections import Counter
 
-VERSION = "1.5"
+VERSION = "1.6"
 RELEASES = "https://api.github.com/repos/socrux/NotifyGame/releases/latest"
 FICHIER = "https://github.com/socrux/NotifyGame/releases/download/v{}/mc-discord.py"
 
@@ -59,7 +59,7 @@ JEUX = {
 }
 CARTES = 10  # au plus dans un message Discord
 TETES = "https://minotar.net/helm/{}/64.png"  # chargée par Discord, pas par ce service ; tête par défaut si le pseudo est inconnu
-LECTURE = 1  # à augmenter quand lire_ligne note quelque chose de plus : les logs sont relus pour compléter les anciennes runs
+LECTURE = 2  # à augmenter quand lire_ligne note quelque chose de plus : les logs sont relus pour compléter les anciennes runs
 
 RE_LIGNE = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\] \[(.+?)/[A-Z]+\]:?\s*(.*)$")
 RE_COULEUR = re.compile(r"§.")
@@ -75,7 +75,7 @@ def scores_neufs():
         "runs": [], "connus": [], "bloc": None, "lecture": LECTURE,
         "temps": {}, "sessions": {}, "handicaps": {}, "progres": {}, "lieux": {}, "actif": 0, "debut": None,  # run en cours
         "horloge": 0, "seconde": None, "minuit": None, "inode": None, "position": 0,
-        "messages": [], "annonce": False,  # [identifiant, empreinte] de chaque message du salon
+        "messages": [], "annonce": False, "relance": False,  # [identifiant, empreinte] de chaque message du salon
         "bilan_id": None,  # avant la 1.4 ; gardé pour pouvoir y revenir
     }
 
@@ -102,6 +102,13 @@ def completer(runs, sources):
         for cle, valeur in connus.get(cle_run(run), {}).items():
             if not run.get(cle):
                 run[cle] = valeur
+
+
+def fusionner(connus, lus):
+    """Les runs déjà connus, complétés, plus ceux que les logs ont en plus. Ceux qui n'ont plus de logs sont les plus anciens."""
+    completer(connus, lus)
+    gardes, dans_logs = {cle_run(r): r for r in connus}, {cle_run(r) for r in lus}
+    return [r for r in connus if cle_run(r) not in dans_logs] + [gardes.get(cle_run(r), r) for r in lus]
 
 
 def finir_run(e):
@@ -334,8 +341,13 @@ def duree(secondes):
     return f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s" if m else f"{s}s"
 
 
+def duree_courte(secondes):
+    """Sans les secondes au-delà d'une heure : la place est comptée."""
+    return duree(secondes).rsplit(" ", 1)[0] if secondes >= 3600 else duree(secondes)
+
+
 def par_valeur(d):
-    return sorted(d.items(), key=lambda kv: -kv[1])
+    return sorted(d.items() if isinstance(d, dict) else d, key=lambda kv: -kv[1])
 
 
 def champ(nom, lignes, limite=1024):
@@ -416,7 +428,10 @@ def carte_run(run):
     lignes = [f"> {run['mort'][:300]}"] if run["mort"] else []
     lignes.append(f"⏱️ Temps survécu : **{run['duree'] or 'inconnu'}**")
     if run.get("fin"):  # Discord montre l'heure de celui qui lit
-        lignes.append("📅 " + " → ".join(f"<t:{t}:f>" for t in (run.get("debut"), run["fin"]) if t))
+        jours = ["", *(f"<t:{t}:d> <t:{t}:t>" for t in (run.get("debut"), run["fin"]) if t)]
+        if len(jours) == 3 and minuit(run["debut"]) == minuit(run["fin"]):  # le même jour n'est écrit qu'une fois
+            jours[2] = f"<t:{run['fin']}:t>"
+        lignes.append("📅 " + " → ".join(jours[1:]))
     if run.get("lieu"):
         monde, x, y, z, niveau = run["lieu"]
         monde = "Nether" if "nether" in monde else "End" if "end" in monde else "Surface"
@@ -428,7 +443,7 @@ def carte_run(run):
     champs = champ_etapes(progres)
     for joueur, t in par_valeur(run["joueurs"]):
         signe = "☠️" if joueur == victime else "⚔️" if joueur == tueur else "👤"
-        details = [f"⏳ {duree(t)}"]
+        details = [f"⏳ {duree_courte(t)}"]
         if recus := run.get("handicaps", {}).get(joueur):
             details.append(f"♿ {', '.join(recus)}")
         if c := run.get("chiffres", {}).get(joueur):
@@ -439,9 +454,11 @@ def carte_run(run):
     return carte(titre, "\n".join(lignes), VIOLET if tueur else ROUGE, champs)
 
 
-def classement(scores, montrer, maximum=10):
-    return [f"{'🥇🥈🥉'[i] if i < 3 else f'**{i + 1}.**'} **{nom}** · {montrer(n)}"
-            for i, (nom, n) in enumerate(par_valeur(scores)[:maximum])]
+def classement(titre, scores, montrer, maximum):
+    """Une ligne pleine largeur : en colonnes, tout se coupe dès que la fenêtre de Discord est étroite."""
+    places = [f"{'🥇🥈🥉'[i] if i < 3 else f'{i + 1}.'} **{nom}** {montrer(n)}".replace(" ", "\u00a0")  # une place ne se coupe pas
+              for i, (nom, n) in enumerate(par_valeur(scores)[:maximum])]
+    return {**champ(titre, [" · ".join(places)]), "inline": False}
 
 
 def carte_podium(e):
@@ -453,28 +470,28 @@ def carte_podium(e):
         for joueur, c in run.get("chiffres", {}).items():
             for cle, somme in sommes.items():
                 somme[joueur] += c[cle]
-    durees = {f"Run #{r['num']}": t for r in runs if (t := en_secondes(r["duree"]))}
+    durees = [(f"Run #{r['num']}", t) for r in runs if (t := en_secondes(r["duree"]))]  # deux runs peuvent avoir le même numéro
     trahisons = sum(1 for r in runs if r["tueur"])
 
     texte = f"🪦 Runs terminés : **{len(runs)}**\n⏳ Temps de jeu total : **{duree(sum(totaux.values()))}**"
     if durees:
-        texte += f"\n📏 Survie moyenne : **{duree(sum(durees.values()) / len(durees))}**"
+        texte += f"\n📏 Survie moyenne : **{duree(sum(t for _, t in durees) / len(durees))}**"
     if trahisons:
         texte += f"\n⚔️ Trahisons : **{trahisons}**"
 
-    def morts(n):
-        return pluriel(n, "mort")
-
-    champs = [
-        champ("⏱️ Plus longues runs", classement(durees, duree, 5)),
-        champ("⏳ Temps de jeu", classement(totaux, duree)),
-        champ("☠️ Morts", classement(Counter(r["victime"] for r in runs if r["victime"]), morts)),
-        champ("🪦 Causes de mort", classement(Counter(cause_mort(r)[0] for r in runs), morts, 5))]
-    for nom, scores, montrer in (("🗡️ Mobs tués", sommes["mobs"], nombre), ("⛏️ Blocs minés", sommes["blocs"], nombre),
-                                 ("💎 Diamants minés", sommes["diamants"], nombre), ("🥾 Distance", sommes["metres"], distance),
-                                 ("🏅 Progrès", progres, nombre)):
-        if lignes := classement(+scores, montrer, 5):  # + retire les zéros
-            champs.append(champ(nom, lignes))
+    champs = []
+    for nom, scores, montrer, maximum in (
+            ("⏱️ Plus longues runs", durees, duree_courte, 5),
+            ("⏳ Temps de jeu", totaux, duree_courte, 10),
+            ("☠️ Morts", Counter(r["victime"] for r in runs if r["victime"]), nombre, 10),
+            ("🪦 Causes de mort", Counter(cause_mort(r)[0] for r in runs), nombre, 5),
+            ("🗡️ Mobs tués", +sommes["mobs"], nombre, 5),  # + retire les zéros
+            ("⛏️ Blocs minés", +sommes["blocs"], nombre, 5),
+            ("💎 Diamants minés", +sommes["diamants"], nombre, 5),
+            ("🥾 Distance", +sommes["metres"], distance, 5),
+            ("🏅 Progrès", +progres, nombre, 5)):
+        if scores:
+            champs.append(classement(nom, scores, montrer, maximum))
     return carte("🏆 PODIUM", texte, OR, champs)
 
 
@@ -496,7 +513,7 @@ def pages_scores(e):
 def en_texte(c):
     """Une carte en texte simple, pour l'aperçu de la page."""
     texte = "\n".join([c["title"], c["description"], *(f"\n{x['name']}\n{x['value']}" for x in c["fields"])])
-    return re.sub(r"<t:(\d+):f>", lambda m: time.strftime("%d/%m/%Y %H:%M", time.localtime(int(m[1]))), texte)
+    return re.sub(r"<t:(\d+):([dt])>", lambda m: time.strftime("%d/%m/%Y" if m[2] == "d" else "%H:%M", time.localtime(int(m[1]))), texte)
 
 
 # ---------------------------------------------------------------- Discord
@@ -559,6 +576,9 @@ def synchroniser(url, e, pages):
             supprimer(url, messages[-1][0])
             messages.pop()
 
+    if e["relance"]:
+        garder(0)
+        e["relance"] = False
     # Modifier un message ne prévient personne : pour @everyone, le dernier est supprimé puis renvoyé.
     garder(len(pages) - 1 if e["annonce"] else len(pages))
     for i, page in enumerate(pages):
@@ -699,6 +719,9 @@ def actualiser_statuts(etat, cfg, presents):
         complet = {"content": f"## 📡 État des serveurs\nVérifié <t:{maintenant}:R>\n"
                               "-# Au-delà de 20 minutes, la machine ne répond plus.", "embeds": cartes[:CARTES]}
         try:
+            if m["id"] and m.get("relance"):
+                supprimer(url, m["id"])
+                m["id"] = None
             if m["id"]:
                 try:
                     discord(f"{url}/messages/{m['id']}", "PATCH", complet)
@@ -708,7 +731,7 @@ def actualiser_statuts(etat, cfg, presents):
                     m["id"] = None  # supprimé à la main : on en remet un
             if not m["id"]:
                 m["id"] = discord(url + "?wait=true", "POST", complet)["id"]
-            m.update(champs=cartes, prochain=maintenant + 600)
+            m.update(champs=cartes, prochain=maintenant + 600, relance=False)
         except OSError as err:
             delai = max(60, attente(err) or 600)
             m.update(champs=None, prochain=maintenant + delai)
@@ -863,7 +886,7 @@ class Service:
             change = change or position != (e["inode"], e["position"])
             if e["lecture"] != LECTURE:
                 relu = importer(None, f"{VOLUMES}/{uuid}/logs")
-                completer(e["runs"], relu["runs"])
+                e["runs"] = fusionner(e["runs"], relu["runs"])  # des logs ont pu être ajoutés à la main depuis
                 e.update({cle: relu[cle] for cle in ("progres", "lieux", "actif", "debut", "lecture")})
                 change = True
             for run in runs:
@@ -973,7 +996,7 @@ class Service:
             if nouveau:
                 ancien = self.etat["scores"].get(uuid, {})
                 nouveau["messages"] = ancien.get("messages", [])
-                completer(nouveau["runs"], ancien.get("runs", []))  # graine et statistiques ne sont pas dans les logs
+                nouveau["runs"] = fusionner(ancien.get("runs", []), nouveau["runs"])  # graine et statistiques ne sont pas dans les logs
                 self.etat["scores"][uuid] = nouveau
                 if f := self.ouverts.pop(uuid, None):
                     f.close()
@@ -989,6 +1012,20 @@ class Service:
             self.cfg = {**self.cfg, "serveurs": {**self.cfg["serveurs"], uuid: serveur}}
             sauver(ETAT, self.etat)
             sauver(CONFIG, self.cfg)
+
+    def relancer(self, uuid):
+        """Relit les logs de ce serveur, supprime ses messages (scores et statuts) et les renvoie en bas de leur salon, sans @everyone."""
+        with self.verrou:
+            serveur = self.cfg["serveurs"].get(uuid, NON_REGLE)
+            if not serveur["scores"] and not serveur.get("statuts"):
+                raise ValueError("Ce serveur n'a ni scores ni statuts à relancer.")
+            if serveur["scores"]:
+                self.etat["scores"][uuid].update(relance=True, lecture=0)  # 0 : ses logs seront relus
+                self.a_publier.add(uuid)
+            if m := self.etat.get("messages", {}).get(serveur.get("statuts")):
+                m.update(relance=True, prochain=0)
+                self.prochaine_alerte = 0
+            sauver(ETAT, self.etat)
 
     def verifier(self, mot_de_passe, ip):
         with self.verrou_acces:  # un essai à la fois, sinon des essais simultanés passeraient sous la limite
@@ -1107,10 +1144,13 @@ class Page(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/maj":  # mc-discord-maj.path voit ce fichier vide ; rien d'autre n'est transmis
             open(DEMANDE, "w").close()
             return self.repondre(200, {})
-        m = re.fullmatch(r"/api/serveurs/([0-9a-f-]{36})(/apercu)?", self.path)
+        m = re.fullmatch(r"/api/serveurs/([0-9a-f-]{36})(/apercu|/relancer)?", self.path)
         if not m or m[1] not in os.listdir(VOLUMES):
             return self.repondre(404, {"erreur": "Serveur inconnu."})
-        if m[2]:
+        if m[2] == "/relancer":
+            self.service.relancer(m[1])
+            self.repondre(200, {})
+        elif m[2]:
             e = importer(demande.get("archive"), f"{VOLUMES}/{m[1]}/logs")
             self.repondre(200, {"bilan": en_texte(carte_podium(e)), "runs": [en_texte(carte_run(r)) for r in e["runs"]]})
         else:
@@ -1506,7 +1546,7 @@ HTML = (TETE + """<main>
       <pre hidden></pre>
     </div>
   </div>
-  <div class="pied"><button class="principal">Enregistrer</button><span role="status"></span></div>
+  <div class="pied"><button class="principal">Enregistrer</button><button type="button" class="relancer">Relancer les messages</button><span role="status"></span></div>
 </form>
 </template>
 <script>
@@ -1551,6 +1591,12 @@ function carte(s) {
     pre.textContent = [d.bilan, ...d.runs.reverse()].join('\\n\\n———\\n\\n').replaceAll('**', '');
     pre.hidden = false;
     etat.textContent = 'Aperçu seulement : rien n\\'est encore enregistré.';
+  });
+  const relancer = f.querySelector('.relancer');
+  relancer.hidden = !s.scores && !s.statuts;
+  relancer.onclick = () => agir(f, 'Demande envoyée…', async etat => {
+    await api('/serveurs/' + s.uuid + '/relancer', {});
+    etat.className = 'ok'; etat.textContent = 'Les scores et les statuts repartent en bas de leur salon, sans @everyone.';
   });
   f.onsubmit = ev => { ev.preventDefault(); agir(f, 'Enregistrement…', async () => {
     const liste = await api('/serveurs/' + s.uuid, {nom: c.nom.value, jeu: c.jeu.value, everyone: c.everyone.checked, archive: c.archive.value.trim(),
